@@ -28,7 +28,8 @@ inline constexpr size_t kNativeActBytes =
 /// Bytes of the largest quantized down activation (640 values as Q8_0: 20 x 34, or Q8_K 3 x 292); never below 1024,
 /// and it grows with the compiled expert width (1024 values as Q8_K need 1168).
 inline constexpr size_t kNativeHBytes =
-    native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) > 1024 ? native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) : 1024;
+    native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) > 2560 ? native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) : 2560;
+inline constexpr int kNativeMaxFF = strata::core::kCompiledGeometry.n_ff > 2048 ? strata::core::kCompiledGeometry.n_ff : 2048;
 
 /// Arithmetic fixed for one pool batch. WindowInvariant preserves the legacy singleton result at every width.
 enum class NativeArithmetic { Default, WindowInvariant };

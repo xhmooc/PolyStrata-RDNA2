@@ -38,6 +38,9 @@ namespace strata::core {
 /// What the loader had to DO for a tensor, decided by `tools/pack_index.py` and written into the index
 /// rather than inferred here.  The four cases are distinguishable in the manifest only by combining
 /// `source_type` with `values_fp16`, and getting that combination wrong yields a plausible tensor.
+/// Pack format v4 adds ne2 for three-dimensional tensors. Earlier versions omit it.
+inline constexpr int kPackIndexVersion = 4;
+
 enum class WeightKind : int {
     Verbatim = 0,   ///< quantized planes, or F16 already stored as 2 bytes: copy straight through
     Bf16InF32 = 1,  ///< the pack holds the bf16 value promoted to f32: take the HIGH 16 BITS (exact)
@@ -50,6 +53,9 @@ struct WeightRef {
     uint64_t bytes = 0;
     int64_t ne0 = 0;              ///< the manifest's own shape, ne0 the CONTIGUOUS axis
     int64_t ne1 = 0;
+    /// The third dimension, 0 when there is none (as ne1 is for a 1-D tensor). hy4-flash's MLA keeps kv_b split
+    /// per head, so blk.N.attn_k_b.weight is [192, 512, heads] and a consumer needs the head count from here.
+    int64_t ne2 = 0;
     int64_t elements = 0;
     WeightKind kind = WeightKind::Verbatim;
     /// The canonical-form attributes, valid only for a quantized VERBATIM tensor (`code_bits != 0`).
@@ -100,6 +106,12 @@ struct WeightRef {
     /// STRATA_HC_Q8 (experiment): non-null when `data` holds int8 codes [ne1][ne0] of a BF16 hyper-connection
     /// projection quantized Q8_0-style (one fp32 scale per 32 contiguous values, `q8_scale[ne1][ne0 / 32]`).
     const float* q8_scale = nullptr;
+    /// STRATA_HC_REQ8 on a layer split: a SECOND copy of a BF16 hyper-connection down / up projection, int8 codes
+    /// [ne1][ne0] and one fp32 scale per 32 values ([ne1][ne0 / 32], the q8_scale rule), on this stage's card, read by the
+    /// verify window only; `data` keeps the BF16 rows for the prompt path (WeightTable::make_hc_i8_copies).
+    const void* dec_i8 = nullptr;
+    const float* dec_i8_scale = nullptr;
+    bool dec_i8_s16 = false;   ///< STRATA_HC_REQ8=2: dec_i8_scale holds fp16 scales, one per 16 values
 };
 
 struct LoadReport {
@@ -126,6 +138,9 @@ public:
     static bool index_code_bits(const std::string& pack_dir, const std::string& name, int& code_bits,
                                 std::string& err);
 
+    /// Skip shape-only tensors whose quantized data is loaded separately.
+    static bool index_shape_only(const std::string& pack_dir, std::set<std::string>& out, std::string& err);
+
     /// Load every tensor in `<pack_dir>/index.txt` into `arena_base`.
     ///
     /// `arena_bytes` MUST be at least `pool_bytes`; the loader checks rather than trusting the caller,
@@ -146,6 +161,11 @@ public:
     bool load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::string& err);
     /// The tensor names `load_hc_q8` converts, for the loader's skip set.
     static void hc_q8_names(int64_t n_layers, std::set<std::string>& out);
+    /// STRATA_HC_REQ8 on a layer split: the decode copies (`dec_i8`, `dec_i8_scale`) of layers [lb, le)'s hyper-connection
+    /// down / up projections, quantized from the BF16 rows this table holds (load_hc_q8's rule), in one allocation on the
+    /// current device.  The BF16 rows stay.  Every such projection in the range must be resident BF16.  `bytes` = the
+    /// allocation, `n` = the matrices.  `s16` (STRATA_HC_REQ8=2): one fp16 scale per 16 values (hc_req8_quantize16).
+    bool make_hc_i8_copies(int64_t lb, int64_t le, uint64_t& bytes, int& n, std::string& err, bool s16 = false);
     const std::map<std::string, WeightRef>& all() const { return table_; }
     const LoadReport& report() const { return report_; }
 

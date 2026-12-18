@@ -89,6 +89,16 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream);
 
+/// Opt-in (the prompt path's STRATA_KV_PF_RESIDENT=1): make every block of [b0, b1) resident - the same claim, clock
+/// sweep and copy from the host copy as `kv_stream_resolve`, for a run of blocks instead of a selection's.  A block
+/// already resident only takes the call's epoch (it cannot be a victim of this call).  `b1 - b0 <= n_slots`.
+/// A missing block at or past `copy_end` gets its slot WITHOUT the copy: the caller says it holds no cell yet and
+/// appends to it next (the append writes the host copy and the slot), so its unwritten cells are as undefined in the
+/// slot as in RAM, and nothing reads them.  Capturable.  Hits are not counted as lookups; a miss that is read from
+/// RAM counts as one lookup and one miss.
+void kv_stream_resolve_range(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                             int64_t b0, int64_t b1, int64_t copy_end, const QsaShapes& s, void* stream);
+
 /// Multi-slot grouped KV resolve: resolves up to kKvResolveMaxGroups distinct streamed slots in
 /// one resolve launch (`grid = ng`) and one copy launch (`grid = (copy_x, ng)`). Every group in `g` MUST name a
 /// distinct KvStreamMap (cross-slot disjointness) and satisfy `ntok[i] * max_pages_per_q <= map[i].n_slots`.

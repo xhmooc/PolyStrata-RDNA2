@@ -7,6 +7,8 @@
 
 #include <cstdint>
 
+#include "dp4a_rdna1.hpp"
+
 namespace strata::hip_compat {
 
 __device__ __forceinline__ int signed_byte(uint32_t word, int lane) {
@@ -42,18 +44,8 @@ __device__ __forceinline__ int dp4a(int a, int b, int c) {
     // operands directly, avoiding separate shift/mask/sign-extension work.  gfx1010 takes this since #4855 (Keoian; no card here
     // runs it): the community switch, cmake -DSTRATA_AMD_COMMUNITY_TUNING=OFF, defines STRATA_AMD_COMMUNITY_DOT_OFF and
     // gfx1010 gets the portable loop again (strata/core/amd_community.hpp).
-    // Adapted from pinned llama.cpp ggml-cuda/common.cuh (MIT; see
-    // third_party/ggml/LICENSE), same modulo-2^32 accumulation contract.
-    int lo, hi;
-    asm("v_mul_i32_i24 %1, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_0 src1_sel:BYTE_0\n"
-        "v_mul_i32_i24 %2, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:BYTE_1\n"
-        "v_add3_u32 %0, %1, %2, %0\n"
-        "v_mul_i32_i24 %1, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_2 src1_sel:BYTE_2\n"
-        "v_mul_i32_i24 %2, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_3 src1_sel:BYTE_3\n"
-        "v_add3_u32 %0, %1, %2, %0\n"
-        // c changes before the high-byte reads; it must not alias a or b.
-        : "+&v"(c), "=&v"(lo), "=&v"(hi) : "v"(a), "v"(b));
-    return c;
+    // same modulo-2^32 accumulation contract as the other branches (hip_compat/dp4a_rdna1.hpp, no dot instruction).
+    return strata::hip_compat::dp4a_rdna1(a, b, c);
 #else
     const uint32_t ua = static_cast<uint32_t>(a);
     const uint32_t ub = static_cast<uint32_t>(b);
@@ -87,6 +79,16 @@ __device__ __forceinline__ int vsub4(int a, int b) {
     return static_cast<int>(((ua | kHigh) - (ub & ~kHigh)) ^ ((ua ^ ~ub) & kHigh));
 }
 
+// One bit per byte (bits only at 0x01010101) to 0x00 / 0xff bytes.  bits * 0xff is v_mul_lo_u32, quarter rate on
+// gfx10; v_perm_b32 with selector byte 12 + bit gives 0x00 (12) or 0xff (13) per byte, the same bits at full rate.
+__device__ __forceinline__ uint32_t byte_mask01(uint32_t bits) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_perm(0u, 0u, 0x0C0C0C0Cu + bits);
+#else
+    return bits * 0xffu;
+#endif
+}
+
 // CUDA's packed signed-byte saturating subtract: the wrapping difference, and in each lane that overflowed (operand
 // signs differ and the result's sign differs from the minuend's) the bound on the minuend's side, 0x7f or 0x80.
 __device__ __forceinline__ int vsubss4(int a, int b) {
@@ -94,7 +96,7 @@ __device__ __forceinline__ int vsubss4(int a, int b) {
     const uint32_t ub = static_cast<uint32_t>(b);
     const uint32_t d = static_cast<uint32_t>(vsub4(a, b));
     const uint32_t overflow = (ua ^ ub) & (ua ^ d) & kHigh;
-    const uint32_t mask = (overflow >> 7) * 0xffu;
+    const uint32_t mask = byte_mask01(overflow >> 7);
     const uint32_t bound = 0x7f7f7f7fu + ((ua & kHigh) >> 7);
     return static_cast<int>((d & ~mask) | (bound & mask));
 }
@@ -104,7 +106,7 @@ __device__ __forceinline__ int vsubss4(int a, int b) {
 __device__ __forceinline__ int vcmpne4(int a, int b) {
     const uint32_t t = static_cast<uint32_t>(a) ^ static_cast<uint32_t>(b);
     const uint32_t nonzero = (((t & ~kHigh) + ~kHigh) | t) & kHigh;
-    return static_cast<int>((nonzero >> 7) * 0xffu);
+    return static_cast<int>(byte_mask01(nonzero >> 7));
 }
 
 // CUDA's mask argument describes participating lanes. The current kernel set uses full

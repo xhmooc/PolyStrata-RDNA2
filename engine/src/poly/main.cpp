@@ -29,6 +29,7 @@
 #include "shared_prefix_writer.hpp"
 #include "wide_cap.hpp"
 #include "serve_hold.hpp"
+#include "strata/core/arch_defaults.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/poly/cpu_topology.hpp"
@@ -6782,6 +6783,23 @@ int main(int argc, char** argv) {
 #endif
         std::puts(capabilities.c_str());
         return 0;
+    }
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    {
+        int nd = 0;
+        cudaDeviceProp dp{};
+        if (cudaGetDeviceCount(&nd) == cudaSuccess && nd > 0 && cudaGetDeviceProperties(&dp, 0) == cudaSuccess) {
+            bool all_igpu = true;
+            for (int d = 0; d < nd; ++d) {
+                cudaDeviceProp q{};
+                if (cudaGetDeviceProperties(&q, d) != cudaSuccess || !q.integrated) { all_igpu = false; break; }
+            }
+            (void) cudaGetLastError();
+            strata::core::apply_arch_defaults(dp.gcnArchName, all_igpu, 1, false);
+        } else {
+            (void) cudaGetLastError();
+        }
     }
 #endif
     no_power_throttling();

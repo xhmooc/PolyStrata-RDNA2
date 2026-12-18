@@ -39,6 +39,7 @@ struct NativeSharedWeights {
     const void* down_data = nullptr;
     void* q8_1 = nullptr;
     const void* x_q8_1 = nullptr;   // optional pre-quantized Q8_1 input for gate/up in shared_expert_multi
+    bool fuse_set = false;   // per-call gate/up SET, used by STRATA_MTP_FUSE
     void* q8_1_il = nullptr;        // optional interleaved Q8_1 scratch for native_mmvq_il (bit-exact!)
 };
 
@@ -81,7 +82,11 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream, const void* x_q8_1_ready = nullptr,
-                         int lfuse = 0);   // S26 STRATA_LFUSE: bit 0 gate computed + applied by the caller, bit 1 gate/up pair
+#ifdef STRATA_WITH_LOOP
+                         int lfuse = 0, int loop_pass = -1, int64_t loop_layer = -1);   // S26 STRATA_LFUSE (bit 2: STRATA_NODE_FUSE sets gate/up) + Looped adapter LoRA
+#else
+                         int lfuse = 0);   // S26 STRATA_LFUSE: bit 0 gate computed + applied by the caller, bit 1 gate/up pair; STRATA_NODE_FUSE: bit 2 gate/up by native_mmvq_set
+#endif
 
 /// The MoE block's final combination, `ref/moe.py::moe` L156:
 ///

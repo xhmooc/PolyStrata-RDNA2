@@ -37,7 +37,14 @@ inline int i8_switch_parse(const char* text) {
 inline int i8_switch_effective(int state, bool mmq_free) { return state == -1 && mmq_free ? 1 : state; }
 
 /// Does the build / card class alone (switch not set) take the int8 kernels: the RDNA2 class, or any card in a build without MMQ.
+// FORK: a build with the fork's MMQ prompt path (STRATA_PREFILL_MMQ: the RDNA2-tuned MMQ tiles) keeps gfx103x on it by default - measured on
+// 2x PRO V620, UD31 IQ4_XS, 4006-token prompt: MMQ median 682 tok/s vs the int8 kernels 597 (docs/bench-results/2026-11-23-upstream-sync-ab).
+// STRATA_EXPERT_I8=1 still asks for the int8 kernels.
+#if defined(STRATA_FORK_PREFILL_MMQ)
+inline bool i8_expert_class_default(int state, const char* gcn, bool mmq_free = false) { (void) gcn; return state == -1 && mmq_free; }
+#else
 inline bool i8_expert_class_default(int state, const char* gcn, bool mmq_free = false) { return state == -1 && (mmq_free || gfx_arch_is_gfx103x_i8(gcn)); }
+#endif
 
 /// The order of the prompt-expert paths for one layer of one chunk: the fused kernels (a long chunk on a layer they cover) and the staged group entry (a short chunk, the fused kernels'
 /// entry) come first, the int8 kernels take what is left, the FP16 path what even they do not cover.  This holds for a value the user set too (STRATA_EXPERT_I8=1 asks for the int8 kernels

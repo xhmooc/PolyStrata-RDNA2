@@ -21,9 +21,12 @@
 
 #include "strata/core/layer.hpp"
 #include "strata/core/pinned_ring.hpp"
+#include "strata/core/draft_cum.hpp"
+#include "strata/core/draft_context.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -114,11 +117,14 @@ public:
     void kv_restore(int64_t upto);
     /// The VRAM bind() will allocate for a native head of `head_row_bytes` per vocabulary row: the draft logits and
     /// the draft head over rt/draft_vocab.bin's subset.  The expert cache is sized before bind(), so it reserves this.
-    uint64_t bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const;
+    /// proxy_only excludes legacy bindings already covered by layer-split headroom.
+    uint64_t bind_bytes(uint64_t head_row_bytes, int64_t n_vocab, bool proxy_only = false) const;
     /// The main model's embedding and head, and the verify window's final residuals (T rows, hc*n_embd each).
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
               const MtpDrafter* shared = nullptr);
     void set_window_R(const float* window_R) { window_R_ = window_R; }
+    bool begin_context(const int64_t* prompt, int64_t n, std::string& err);
+    void note_context(const int32_t* ids, int n, bool candidates = false) { if (ctx_base_) ctx_rows_.note(ids, n, candidates); }
 
     /// Prompt cells [cell0, cell0 + n): residual rows `R_rows` (device, hc*n_embd each) and `next_tokens` (host,
     /// the token at position cell+1).  Runs in batches of up to max_t rows.  `sync` false: returns without waiting
@@ -155,6 +161,7 @@ public:
     /// STRATA_SPEC_COST: called after each draft step with (index, probability) instead of the `min_p` test; false ends the chain.
     /// Also called once for the last step of a chain that reached its length (so the rule sees every draft). Empty: min_p decides.
     void set_chain_rule(std::function<bool(int, float)> f) { chain_rule_ = std::move(f); }
+    void set_draft_cum(const DraftCumAdapt* rule) { cum_on_ = rule != nullptr; if (rule) cum_rule_ = *rule; }
 
     bool draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                      float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr, DraftResult* result = nullptr);
@@ -272,11 +279,12 @@ private:
         return true;
     }
     /// The layer's front for T rows at step rows [row0, +T): the embedding, the fc projections, the attention
-    /// hyper-connection read (R_, inj_, mixed_) and the K/V appended.
-    bool record_front(int T, int row0, cudaStream_t cs, std::string& err);
+    /// hyper-connection read (R_, inj_, mixed_) and the K/V appended. project_q also leaves Q ready for a one-row rest.
+    bool record_front(int T, int row0, cudaStream_t cs, std::string& err, bool project_q = false);
     /// The rest for row 0 at step row `step_row`: the attention from the q projection, the MLP, the final mixer,
     /// the head, the draft and its probability.  Needs row 0's R_, inj_ and mixed_ (its q8_1 rows in xq_).
-    bool record_rest(int step_row, cudaStream_t cs, std::string& err);
+    /// q_ready reuses record_front's one-row projection instead of projecting Q again.
+    bool record_rest(int step_row, cudaStream_t cs, std::string& err, bool q_ready = false);
     // STRATA_BATCH_MTP_FUSED=1: lazy staging, multi-slot front/rest recording, and LRU graph cache
     bool ensure_batch_mtp_buffers(std::string& err);
     bool record_front_slots(int T, const int32_t* tok_d, const int32_t* step_d, const int32_t* pos_d,
@@ -290,12 +298,12 @@ private:
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
     bool capture_round(int T, bool coupled, std::string& err);
     bool capture_step(int j, bool coupled, std::string& err);
-    cudaGraphExec_t step_exec_[9] = {};
+    cudaGraphExec_t step_exec_[strata::kernels::kVerifyLongT + 1] = {};
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
     bool setup_coupled(std::string& err);
-    cudaGraphExec_t round_exec_c_[9] = {};
-    cudaGraphExec_t step_exec_c_[9] = {};
+    cudaGraphExec_t round_exec_c_[strata::kernels::kVerifyLongT + 1] = {};
+    cudaGraphExec_t step_exec_c_[strata::kernels::kVerifyLongT + 1] = {};
     bool coupled_ok_ = false, coupled_active_ = false;
     bool coupled_rec_ = false;   ///< record_forward: the full layer ends in the coupled sampler (draft coupled_j_)
     int coupled_j_ = 0;
@@ -318,6 +326,12 @@ private:
     int max_drafts_ = 1 << 30;
     bool hnorm_stream_ = false;
     bool q4_ = false, q4_head_ = false;
+    bool fuse_ = false;   ///< STRATA_MTP_FUSE=1, gfx1030 only; selected before graph capture
+    void* head_wide_scratch_ = nullptr;   ///< carved only for the opt-in draft head
+    void* head_proxy_ = nullptr;
+    void* head_proxy_scratch_ = nullptr;
+    uint64_t head_vocab_hash_ = 0;
+    mutable bool head_proxy_reserve_noted_ = false;
     uint8_t* dense4_ = nullptr;              ///< --mtp-q4: Q4_0 copies of the Q8_0 tensors
     std::vector<std::pair<std::string, uint64_t>> q4_off_;
     int dhead_type_ = -1;                    ///< the draft head subset's ggml type (the main head's, or Q4_0)
@@ -332,25 +346,28 @@ private:
     std::vector<float> lg_host_;
     // --pipeline-windows 2 (chain_launch)
     bool stage_source_R(int T, std::string& err);   ///< set_source_R's rows into the bound buffer
+    DraftCumAdapt cum_rule_;
+    bool cum_on_ = false;
     bool force_on_ = false, chain_live_ = false;
     const float* src_R_ = nullptr;
     int32_t *h_force_ = nullptr, *m_force_ = nullptr;   ///< the forced tokens (mapped), -1 = the step's own pick
     cudaEvent_t ev_chain_ = nullptr;
-    cudaEvent_t ev_step_[8] = {};                       ///< after each of the first n_early outputs
+    cudaEvent_t ev_step_[strata::kernels::kVerifyLongT] = {};                       ///< after each of the first n_early outputs
     int steps_seen_ = 0, chain_n_ = 0, chain_early_ = 0;
-    int32_t chain_tok_[8] = {};
-    float chain_prob_[8] = {};
+    int32_t chain_tok_[strata::kernels::kVerifyLongT] = {};
+    float chain_prob_[strata::kernels::kVerifyLongT] = {};
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
     cudaStream_t cs_ = nullptr;
-    cudaGraphExec_t prefill_exec_[9] = {};
-    cudaGraphExec_t prefill_dev_exec_[9] = {};
+    cudaGraphExec_t prefill_exec_[strata::kernels::kVerifyLongT + 1] = {};
+    cudaGraphExec_t prefill_dev_exec_[strata::kernels::kVerifyLongT + 1] = {};
     PinnedRing pf_ring_;          ///< #1996: the records above go up from a pinned slot, not from the pageable vector they are built in
     int32_t* pf_dev_ = nullptr;   ///< E-4: a prompt's rows' token / step / position records, uploaded at once
     int64_t pf_cap_ = 0;          ///< its capacity in ints
     cudaStream_t side_ = nullptr;                    // the shared expert's branch of the draft graphs (CUDA)
     cudaEvent_t sh_fork_ = nullptr, sh_join_ = nullptr;
-    cudaGraphExec_t round_exec_[9] = {};
+    bool kv_defer_ = false, kv_open_ = false;
+    cudaGraphExec_t round_exec_[strata::kernels::kVerifyLongT + 1] = {};
 
     struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     std::vector<Tensor> tensors_;
@@ -382,6 +399,10 @@ private:
     uint8_t* dhead_ = nullptr;
     int32_t* dvocab_ = nullptr;
     int64_t n_dvocab_ = 0;
+    int64_t ctx_base_ = 0;
+    DraftContextRows ctx_rows_;
+    void* ctx_bounce_ = nullptr;
+    bool flush_context(std::string& err);
     std::string rt_dir_;
     int64_t window_ = 0;        // attention over the last window_ cells (0 = every cell)
     int64_t cell_floor_ = 0;    // KVA: no draft cell below this one is read or built (set_cell_floor)

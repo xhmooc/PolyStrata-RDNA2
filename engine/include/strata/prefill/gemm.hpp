@@ -44,6 +44,19 @@ public:
     /// true when bf16() runs its products through FP16 tensor cores here (Turing, STRATA_BF16_TC): where X may be FP16
     bool bf16_converts_x() const;
 
+    /// STRATA_HC_DOWNINJ: two BF16 weights over the same K as one product on the FP16 path - Y[T, N1 + N2] (row stride
+    /// ldy >= N1 + N2) = X . [W1; W2]^T, W1's N1 outputs first.  False (nothing launched) off the FP16 path or when the
+    /// two weights do not fit the scratch together; the caller then runs the two products.
+    bool bf16_pair(const uint16_t* X, const uint16_t* W1, int64_t N1, const uint16_t* W2, int64_t N2, float* Y, int64_t T,
+                   int64_t K, int64_t ldy);
+
+    /// STRATA_HC_DOWNSK (HIP, gfx103x devices, the FP16 path): the [W1; W2] product of bf16_pair with K split in S
+    /// parts - P[s][T][N1 + N2] (FP32, dense) = X[:, part s] . [W1; W2][:, part s]^T, X FP16 with row stride K, the
+    /// BF16 weights converted per value in the kernel as the FP16 path converts them.  The caller adds the S parts
+    /// (gr_silu_inj_sk).  False (nothing launched) on other devices or where S does not divide K into 64-value steps.
+    bool hc_down_sk(const uint16_t* X, const uint16_t* W1, int64_t N1, const uint16_t* W2, int64_t N2, float* P,
+                    int64_t T, int64_t K, int S);
+
     /// S (STRATA_HCD_EXACT): the HC down projection (N 320, K 10240) by the WMMA kernel that reproduces hipBLASLt's
     /// solution 1176 / 1177 bit for bit; false (nothing launched) unless hipBLASLt would take one of those for this
     /// shape (so the caller falls back to bf16(), with the same ldx).
@@ -64,10 +77,28 @@ public:
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in
     /// Y's own rows.  Off (default): every call is what it was.  Set by Prefill::init, together with set_act_f16.
     void set_f16_io(bool on) { f16_io_ = on; }
+    /// STRATA_HC_GATED16: the next bf16() on the FP16 path (STRATA_PF_NOWIDEN: also the next native() / f16(), when the
+    /// weight fits the scratch in one piece and the product is rocBLAS's FP16-out call) leaves its output as the GEMM wrote it - FP16 at the start
+    /// of each FP32 row of Y (row t's N halves at Y + t * ldy) - and does not widen it, for a reader that takes the
+    /// halves itself (gr_mix_r).  kept_f16() says whether that call did so (not off the FP16 path, nor when the weight
+    /// went through the scratch in row slices); the request never outlives one bf16() call.
+    void keep_f16_next() { keep_f16_ = true; }
+    bool kept_f16() const { return kept_f16_; }
+    /// E957 (STRATA_DENSE_I8_UPMIX=1, with STRATA_DENSE_I8=1): the next product, when it runs whole as int8 with N == 4 n_embd, writes
+    /// gr_mix_r's outputs (mixed / mixed16 / mixed_h from R, rs, w) instead of Y; take_upmixed says whether it did and clears the request
+    struct Upmix { const float* R; const float* rs; const float* w; float* mixed; uint16_t* mixed16; uint16_t* mixed_h; int64_t n_embd; };
+    void upmix_once(const Upmix& u) { upmix_ = u; upmix_set_ = true; upmixed_ = false; }
+    bool take_upmixed() { const bool u = upmixed_; upmix_set_ = false; upmixed_ = false; return u; }
 
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
 
+    /// STRATA_DENSE_TIMING=1 (debug): an event on the stream; the GPU time since the previous mark is charged to
+    /// `what` (with the product's shape when given).  The GEMM entry points mark their own steps (the weight's
+    /// conversion, the product, the widening); the prompt path marks the kernels between them.  tdump() prints the
+    /// table (count, ms, and for a product its GFLOP/s) and clears it.  Off: both return at once.
+    void tmark(const char* what, int64_t T = 0, int64_t N = 0, int64_t K = 0);
+    void tdump(const char* tag);
     /// STRATA_DEQUANT_SIDE=1 (gemm_dequant_side): a second dequant scratch of scratch_elems() elements, caller-owned
     /// like the first.  native() then dequantizes on a side stream into the two in turn, so a weight's dequant runs
     /// while the kernels queued ahead of its GEMM do; events order every write and read of each scratch, so the
@@ -112,9 +143,13 @@ private:
     static std::atomic<bool>& w16_auto_default_() { static std::atomic<bool> v{false}; return v; }
     void* hipblaslt_state_ = nullptr;
     void* rocblas_state_ = nullptr;   // HIP: the rocBLAS solution table of f16_inplace (STRATA_ROCBLAS_TUNING)
+    void* dense_timer_ = nullptr;     // STRATA_DENSE_TIMING
     void* mxfp8_state_ = nullptr;     // CUDA 12.8+ sm_120+: cuBLASLt MXFP8 (VEC32_UE8M0) dense prefill state
     size_t ws_bytes_ = 0;
     bool f16_io_ = false;
+    bool keep_f16_ = false, kept_f16_ = false;
+    Upmix upmix_{};
+    bool upmix_set_ = false, upmixed_ = false;
     /// cuBLAS 12 answers the default FP16 algorithm of a few (N, K) shapes with CUBLAS_STATUS_INTERNAL_ERROR once
     /// another CUDA device in the process has initialized its context (issue #1650, Turing + Pascal).  A fixed
     /// algorithm (ALGO2) survives that state, but is markedly slower for the wide shapes, so only the shapes that
@@ -143,7 +178,11 @@ private:
     void* mmq_buf_ = nullptr;
     bool mmq_failed_ = false;
     /// Y = X . W^T with FP16 out, written into Y's own rows and widened there (no buffer): prompt_f16() only.
-    void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
+    /// w_scratch (E947): W is the scratch this call's weight was just written into - STRATA_DENSE_I8 may overwrite it.
+    void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                     bool keep_f16 = false, bool w_scratch = false);
+    bool w_scratch_once_ = false;   // E947: native() sets it right before f16() on its scratch; f16() clears it
+    void* i8_buf_ = nullptr;        // E947: StrataDenseI8Buf (src/prefill/dense_i8.h)
 };
 
 /// Pascal, opt-in: Gemm::f16's large dense shapes as cublasSgemm on FP32 copies (gemm.cu; bitwise the FP16 call's

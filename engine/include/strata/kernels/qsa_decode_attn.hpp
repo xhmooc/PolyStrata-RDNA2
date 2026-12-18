@@ -14,6 +14,7 @@
 // the real count comes from `step[kStepWidth]` as for every other capturable QSA kernel.
 #pragma once
 
+#include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/qsa.hpp"
 
 #include <cstdint>
@@ -30,7 +31,21 @@ struct QsaAttnPools {
     const uint8_t* k_q4 = nullptr;      ///< q4_0 block_q4_0 [page][kv_head][page_size][head_dim / 32 * 18]
     const uint8_t* v_q4 = nullptr;
     const int32_t* page_table = nullptr;
+    /// `--kv fp8` (kv_fp8.hpp): k_q / v_q hold E4M3 bytes instead of int8 codes (same layout and scales).  Takes the process-wide
+    /// switch at construction, so every site that builds pools gets it; false (the default) leaves every kernel as it was.
+#if defined(STRATA_KV_FP8)
+    bool fp8 = kv_fp8_enabled();
+#endif
 };
+/// True when the pools hold E4M3 bytes (--kv fp8); constant false in a build without STRATA_KV_FP8.
+STRATA_KVF8_HD bool qsa_pools_fp8(const QsaAttnPools& p) {
+#if defined(STRATA_KV_FP8)
+    return p.fp8;
+#else
+    (void) p;
+    return false;
+#endif
+}
 
 /// Batch windows: every query's own K/V pools - query z reads p[z] (z < n).  n = 0: the call's one `pools`.
 inline constexpr int kAttnRowsMax = 8;
@@ -46,6 +61,12 @@ uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s);
 void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* step,
                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, void* stream);
 
+/// STRATA_PROMPT_ATTN_RDNA2=1 (opt-in, HIP gfx103x, int8 K/V; upstream PR #3381, Vop3p): the prompt's n_q queries without the
+/// decode path's split and merge (one block per query and KV head, online softmax), for any compiled group size (q4_lite's
+/// 8 query heads per KV head too, where the dot4 kernel of STRATA_PA_DOT4 does not apply).  False when it does not apply or is
+/// off (the caller keeps its path); FP32-level differences from the split path, not bitwise.
+bool qsa_prompt_attn_rdna2(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
 /// Plan v0.3 P5: `n_q` queries at once, each with its own selection: q [n_q, n_head, 256], ids [n_q, cap], steps
 /// [n_q, kStepCount], attn [n_q, n_head, 256]; scratch is `n_q` times the single-query size.
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
@@ -77,6 +98,13 @@ void qsa_decode_attn_chunks_only(const float* q, const QsaAttnPools& pools, cons
                                  void* stream);
 void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShapes& s, const float* scratch,
                                 float* attn, int64_t n_q, int v2, void* stream);
+/// For src/kernels/attn_merge_parity.cpp (this tree's STRATA_ATTN_MERGE_V2 port): the chunk pass on attn_chunk_kernel
+/// (daily_chunk 0), whatever the environment says.
+inline void qsa_decode_attn_chunks_only(const float* q, const QsaAttnPools& pools, const int32_t* ids,
+                                        const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch,
+                                        int64_t n_q, void* stream) {
+    qsa_decode_attn_chunks_only(q, pools, ids, steps, cap, s, scratch, n_q, 0, stream);
+}
 /// qsa_decode_attn_batch for up to kAttnRowsMax queries of DIFFERENT sequences (batch slots), query z attending
 /// over rows.p[z] - one launch instead of one per query, the same per-query arithmetic (bit-identical outputs).
 void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,

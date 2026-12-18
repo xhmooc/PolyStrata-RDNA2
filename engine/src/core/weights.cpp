@@ -1,5 +1,6 @@
 // src/core/weights.cpp - the dense-weight loader.  See the header for the engine-vs-pack distinction.
 #include "strata/core/weights.hpp"
+#include "strata/core/hc_req8.hpp"
 #include <vector>
 #include <cmath>
 
@@ -37,6 +38,8 @@ struct IndexRow {
     WeightKind kind = WeightKind::Verbatim;
     uint64_t src_off = 0, src_bytes = 0, dst_off = 0, dst_bytes = 0;
     int64_t ne0 = 0, ne1 = 0;
+    /// Use zero for a missing third dimension.
+    int64_t ne2 = 0;
     int code_bits = 0, code_bias = 0, group_elems = 0, codebook = 0, has_offset = 0;
     uint64_t codes_bytes = 0, scales_bytes = 0, offset_bytes = 0;
     int scales_fp16 = 0;
@@ -122,27 +125,90 @@ bool WeightTable::pool_bytes(const std::string& pack_dir, uint64_t& out, std::st
     return true;
 }
 
-bool WeightTable::index_code_bits(const std::string& pack_dir, const std::string& name, int& code_bits,
-                                  std::string& err) {
+namespace {
+
+/// The index's version from its header line, or 3 when it has none (every index before v4).
+int index_version(std::FILE* f) {
+    char line[1024];
+    const long at = std::ftell(f);
+    int version = 3;
+    while (std::fgets(line, sizeof line, f)) {
+        if (line[0] != '#') break;
+        int v = 0;
+        if (std::sscanf(line, "# strata pack index v%d", &v) == 1) { version = v; break; }
+    }
+    std::fseek(f, at, SEEK_SET);
+    return version;
+}
+
+/// `name file kind src_off src_bytes dst_off dst_bytes ne0 ne1 [ne2] code_bits` - the leading fields of a row,
+/// which is as far as the callers below need to read. v4 put ne2 between ne1 and code_bits, so a reader that
+/// stops at a fixed column has to know the version or it takes one field for another.
+bool row_head(const char* line, int version, char (&name)[256], int64_t& dst_bytes, int& code_bits) {
+    unsigned long long dummy = 0, dst = 0;
+    long long ne = 0, ne2 = 0;
+    int i1 = 0, i2 = 0, bits = 0;
+    const int want = version >= 4 ? 11 : 10;
+    const int got = version >= 4
+        ? std::sscanf(line, "%255s %d %d %llu %llu %llu %llu %lld %lld %lld %d", name, &i1, &i2, &dummy, &dummy,
+                      &dummy, &dst, &ne, &ne, &ne2, &bits)
+        : std::sscanf(line, "%255s %d %d %llu %llu %llu %llu %lld %lld %d", name, &i1, &i2, &dummy, &dummy,
+                      &dummy, &dst, &ne, &ne, &bits);
+    if (got != want) return false;
+    dst_bytes = (int64_t) dst;
+    code_bits = bits;
+    return true;
+}
+
+}  // namespace
+
+bool WeightTable::index_shape_only(const std::string& pack_dir, std::set<std::string>& out, std::string& err) {
     const std::string path = pack_dir + "/index.txt";
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) { err = "cannot open " + path; return false; }
+    const int version = index_version(f);
+    char line[1024];
+    while (std::fgets(line, sizeof line, f)) {
+        if (line[0] == '#') continue;
+        char name[256] = {0};
+        int64_t dst_bytes = 0;
+        int bits = 0;
+        if (!row_head(line, version, name, dst_bytes, bits)) continue;
+        // The rows `load` refuses unless the caller skips them: a quantized tensor the pack carries as a shape
+        // only, because the GGUF form is what serves it.
+        if (bits != 0 && dst_bytes == 0) out.insert(name);
+    }
+    std::fclose(f);
+    return true;
+}
+
+namespace {
+
+bool index_code_bits_impl(const std::string& pack_dir, const std::string& name, int& code_bits,
+                          std::string& err) {
+    const std::string path = pack_dir + "/index.txt";
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { err = "cannot open " + path; return false; }
+    const int version = index_version(f);
     char line[1024];
     code_bits = -1;
     while (std::fgets(line, sizeof line, f)) {
         if (line[0] == '#') continue;
         char row[256] = {0};
-        unsigned long long dummy = 0;
-        long long ne = 0;
-        int i1 = 0, i2 = 0, bits = 0;
-        // the first ten fields of the row `load` parses: name file kind src_off src_bytes dst_off dst_bytes ne0 ne1 code_bits
-        if (std::sscanf(line, "%255s %d %d %llu %llu %llu %llu %lld %lld %d", row, &i1, &i2, &dummy, &dummy, &dummy,
-                        &dummy, &ne, &ne, &bits) != 10)
-            continue;
+        int64_t dst_bytes = 0;
+        int bits = 0;
+        if (!row_head(line, version, row, dst_bytes, bits)) continue;
         if (name == row) { code_bits = bits; break; }
     }
     std::fclose(f);
     return true;
+}
+
+}  // namespace
+
+bool WeightTable::index_code_bits(const std::string& pack_dir, const std::string& name, int& code_bits,
+                                  std::string& err) {
+    return index_code_bits_impl(pack_dir, name, code_bits, err);
 }
 
 bool WeightTable::read_bf16_host(const std::string& name, std::vector<uint16_t>& out, std::string& err) const {
@@ -181,12 +247,25 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
 
     uint64_t pool = 0;
     int align = 0;
+    // The index's own version, from its first line. v4 adds ne2 after ne1; a v3 file has no such column and its
+    // tensors are all two-dimensional. A version this engine does not know may have columns it would misread,
+    // so it is refused rather than parsed as far as the known ones go - the same rule native_experts.txt uses.
+    int version = 3;
     std::vector<IndexRow> rows;
     char line[1024];
     while (std::fgets(line, sizeof line, idx)) {
         if (line[0] == '#') {
             unsigned long long p = 0;
-            int a = 0, t = 0;
+            int a = 0, t = 0, v = 0;
+            if (std::sscanf(line, "# strata pack index v%d", &v) == 1) {
+                if (v < 3 || v > kPackIndexVersion) {
+                    err = "index.txt is v" + std::to_string(v) + "; this engine reads v3 to v" +
+                          std::to_string(kPackIndexVersion) + " (repack with tools/iq_pack.py)";
+                    std::fclose(idx);
+                    return false;
+                }
+                version = v;
+            }
             if (std::sscanf(line, "# align %d pool %llu tensors %d", &a, &p, &t) == 3) { pool = p; align = a; }
             continue;
         }
@@ -195,16 +274,25 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         int kind = 0;
         // The format is written by tools/pack_index.py and is space-separated with no quoting; a name with a
         // space in it would break the parse, which is why the parser REFUSES rather than taking what it got.
-        const int n = std::sscanf(line,
-                                  "%255s %d %d %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNd64 " %" SCNd64 " %d %d %d %d %d %" SCNu64 " %" SCNu64 " %" SCNu64 " %d %d",
-                                  name, &r.file, &kind, &r.src_off, &r.src_bytes, &r.dst_off, &r.dst_bytes,
-                                  &r.ne0, &r.ne1, &r.code_bits, &r.code_bias, &r.group_elems, &r.codebook,
-                                  &r.has_offset, &r.codes_bytes, &r.scales_bytes, &r.offset_bytes,
-                                  &r.scales_fp16, &r.act_kind);
-        if (n != 19) {
+        const int want = version >= 4 ? 20 : 19;
+        const int n = version >= 4
+            ? std::sscanf(line,
+                          "%255s %d %d %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNd64 " %" SCNd64 " %" SCNd64 " %d %d %d %d %d %" SCNu64 " %" SCNu64 " %" SCNu64 " %d %d",
+                          name, &r.file, &kind, &r.src_off, &r.src_bytes, &r.dst_off, &r.dst_bytes,
+                          &r.ne0, &r.ne1, &r.ne2, &r.code_bits, &r.code_bias, &r.group_elems, &r.codebook,
+                          &r.has_offset, &r.codes_bytes, &r.scales_bytes, &r.offset_bytes,
+                          &r.scales_fp16, &r.act_kind)
+            : std::sscanf(line,
+                          "%255s %d %d %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNd64 " %" SCNd64 " %d %d %d %d %d %" SCNu64 " %" SCNu64 " %" SCNu64 " %d %d",
+                          name, &r.file, &kind, &r.src_off, &r.src_bytes, &r.dst_off, &r.dst_bytes,
+                          &r.ne0, &r.ne1, &r.code_bits, &r.code_bias, &r.group_elems, &r.codebook,
+                          &r.has_offset, &r.codes_bytes, &r.scales_bytes, &r.offset_bytes,
+                          &r.scales_fp16, &r.act_kind);
+        if (n != want) {
             // A malformed index line is a WRONG BYTE OFFSET waiting to happen, and a wrong offset decodes to
             // a plausible weight.  Refuse loudly instead of loading the rows that happened to parse.
-            err = "index.txt: could not parse a row (" + std::to_string(n) + " of 19 fields)";
+            err = "index.txt: could not parse a row (" + std::to_string(n) + " of " + std::to_string(want) +
+                  " fields, index v" + std::to_string(version) + ")";
             std::fclose(idx);
             return false;
         }
@@ -280,7 +368,8 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             wr.bytes = r.dst_bytes;
             wr.ne0 = r.ne0;
             wr.ne1 = r.ne1;
-            wr.elements = r.ne0 * (r.ne1 > 0 ? r.ne1 : 1);
+            wr.ne2 = r.ne2;
+            wr.elements = r.ne0 * (r.ne1 > 0 ? r.ne1 : 1) * (r.ne2 > 0 ? r.ne2 : 1);
             wr.kind = r.kind;
             wr.code_bits = r.code_bits;
             wr.code_bias = r.code_bias;
@@ -350,7 +439,8 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             if (r.raw16) c = Conv::Copy;
             else if (r.kind == WeightKind::Bf16InF32) c = Conv::Bf16High;
             else if (r.kind == WeightKind::F16InF32) c = Conv::ToF16;
-            const uint64_t elems = (uint64_t) r.ne0 * (uint64_t) (r.ne1 > 0 ? r.ne1 : 1);
+            const uint64_t elems = (uint64_t) r.ne0 * (uint64_t) (r.ne1 > 0 ? r.ne1 : 1) *
+                               (uint64_t) (r.ne2 > 0 ? r.ne2 : 1);
             if (c != Conv::Copy && (r.src_bytes != elems * 4 || r.dst_bytes != elems * 2)) {
                 // A promoted type is 4 B/elem in and 2 B/elem out, and nothing else.  If those two numbers do
                 // not say so, the shape and the byte counts disagree and the element count this loop would
@@ -476,7 +566,8 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         wr.bytes = r.dst_bytes;
         wr.ne0 = r.ne0;
         wr.ne1 = r.ne1;
-        wr.elements = r.ne0 * (r.ne1 > 0 ? r.ne1 : 1);
+        wr.ne2 = r.ne2;
+        wr.elements = r.ne0 * (r.ne1 > 0 ? r.ne1 : 1) * (r.ne2 > 0 ? r.ne2 : 1);
         wr.kind = r.kind;
         wr.code_bits = r.code_bits;
         wr.code_bias = r.code_bias;
@@ -574,13 +665,7 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         const size_t nb = src.size() / 32;
         q.resize(src.size());
         sc.resize(nb);
-        for (size_t b = 0; b < nb; ++b) {   // Q8_0's rule: d = amax / 127, q = round-to-nearest-even(x / d)
-            float amax = 0.f;
-            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(src[b * 32 + j]));
-            const float d = amax / 127.f, id = d > 0.f ? 1.f / d : 0.f;
-            sc[b] = d;
-            for (int j = 0; j < 32; ++j) q[b * 32 + j] = (int8_t) std::nearbyint(src[b * 32 + j] * id);
-        }
+        hc_req8_quantize(src.data(), src.size(), q.data(), sc.data());   // Q8_0's rule: d = amax / 127, q = round-to-nearest-even(x / d)
         uint8_t* codes = dev + at;
         at += al(q.size());
         float* scales = (float*) (dev + at);
@@ -594,6 +679,84 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         w->q8_scale = scales;
         w->resident = true;
         w->bytes = q.size() + sc.size() * 4;
+    }
+    bytes = total;
+    return true;
+}
+
+bool WeightTable::make_hc_i8_copies(int64_t lb, int64_t le, uint64_t& bytes, int& n, std::string& err, bool s16) {
+    bytes = 0;
+    n = 0;
+    std::vector<WeightRef*> todo;
+    for (auto& [name, w] : table_) {
+        if (name.rfind("blk.", 0) != 0) continue;
+        const bool hc = name.ends_with(".hc_attn_down.weight") || name.ends_with(".hc_attn_up.weight") ||
+                        name.ends_with(".hc_ffn_down.weight") || name.ends_with(".hc_ffn_up.weight");
+        const int64_t l = std::atoll(name.c_str() + 4);
+        if (!hc || l < lb || l >= le || w.dec_i8 != nullptr) continue;
+        if (!w.resident || w.data == nullptr || w.q8_scale != nullptr || w.kind != WeightKind::Bf16InF32 || w.ne0 % 32 != 0 ||
+            w.elements != w.ne0 * w.ne1 || w.bytes != (uint64_t) w.elements * 2) {
+            err = "STRATA_HC_REQ8 (layer split): " + name + " is not a resident BF16 matrix of whole 32-value blocks on this card";
+            return false;
+        }
+        todo.push_back(&w);
+    }
+    if (todo.empty()) return true;
+    auto al = [](uint64_t b) { return (b + 255) & ~(uint64_t) 255; };
+    uint64_t total = 0;   // the codes, and one fp32 scale per 32 values or (s16) one fp16 per 16: the same bytes
+    for (const WeightRef* w : todo) total += al((uint64_t) w->elements) + al((uint64_t) w->elements / 32 * 4);
+    uint8_t* dev = nullptr;
+    if (cudaMalloc((void**) &dev, total) != cudaSuccess) {
+        (void) cudaGetLastError();
+        size_t free_b = 0, total_b = 0;
+        (void) cudaMemGetInfo(&free_b, &total_b);
+        err = "STRATA_HC_REQ8 (layer split): cudaMalloc(" + std::to_string(total >> 20) + " MiB) for the int8 copies failed (" +
+              std::to_string(free_b >> 20) + " MiB free)";
+        return false;
+    }
+    std::vector<uint16_t> h;
+    std::vector<float> src;
+    std::vector<int8_t> q;
+    std::vector<float> sc;
+    std::vector<uint16_t> sh;
+    uint64_t at = 0;
+    for (WeightRef* w : todo) {
+        const size_t ne = (size_t) w->elements;
+        h.resize(ne);
+        if (cudaMemcpy(h.data(), w->data, ne * 2, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "STRATA_HC_REQ8 (layer split): reading the BF16 rows back failed";
+            return false;
+        }
+        src.resize(ne);
+        for (size_t i = 0; i < ne; ++i) {
+            const uint32_t b = (uint32_t) h[i] << 16;   // bf16 -> f32 is exact: the values load_hc_q8 reads from the pack
+            std::memcpy(&src[i], &b, 4);
+        }
+        q.resize(ne);
+        const void* shost = nullptr;
+        if (s16) {
+            sh.resize(ne / 16);
+            hc_req8_quantize16(src.data(), ne, q.data(), sh.data());
+            shost = sh.data();
+        } else {
+            sc.resize(ne / 32);
+            hc_req8_quantize(src.data(), ne, q.data(), sc.data());
+            shost = sc.data();
+        }
+        const size_t sbytes = ne / 32 * 4;   // (= ne / 16 * 2)
+        uint8_t* codes = dev + at;
+        at += al(ne);
+        float* scales = (float*) (dev + at);
+        at += al(sbytes);
+        if (cudaMemcpy(codes, q.data(), ne, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(scales, shost, sbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "STRATA_HC_REQ8 (layer split): upload failed";
+            return false;
+        }
+        w->dec_i8 = codes;
+        w->dec_i8_scale = scales;
+        w->dec_i8_s16 = s16;
+        ++n;
     }
     bytes = total;
     return true;

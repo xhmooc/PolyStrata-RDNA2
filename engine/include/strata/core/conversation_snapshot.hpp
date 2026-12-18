@@ -121,6 +121,9 @@ struct ConversationView {
     const std::vector<ConversationImageKey>& images;
     const std::vector<ConversationCheckpoint>& checkpoints;
     bool cvec;
+#ifdef STRATA_WITH_LOOP
+    uint64_t loop_key = 0;
+#endif
 };
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& session,
                                  const ModelGeometry& g, const QsaState& draft, size_t& bytes, std::string& error);
@@ -236,5 +239,9 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
 ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation& image, int64_t upto,
                                                           SessionState& session, const ModelGeometry& g,
                                                           const QsaState* draft, std::string& error);
+
+// Reserve the current device's persistent host checkpoint buffer at session
+// creation. A no-op unless STRATA_HOST_IMMUNE=1; no device allocation.
+bool conversation_host_prepare(size_t bytes);
 
 } // namespace strata::core

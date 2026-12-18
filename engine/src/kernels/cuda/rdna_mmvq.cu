@@ -375,6 +375,29 @@ bool arch_is_gfx11_wmma() {
     return ok[dev] == 2;
 }
 
+bool arch_is_discrete_rdna2() {
+    static int ok[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (ok[dev] == 0) {
+        cudaDeviceProp p{};
+        ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                   gfx_arch_is_discrete_rdna2(p.gcnArchName)) ? 2 : 1;
+    }
+    return ok[dev] == 2;
+}
+
+// (from NoTensorStrata) the discrete RX 6000 default: the KQ decode kernels for Q4_K/Q5_K/IQ4_XS where they were
+// measured faster (paired gate/up of every width, wide unpaired rows at 4+ columns), without the broad STRATA_RDNA_KQ.
+bool rdna_kq_gfx1030_enabled() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_RDNA_KQ_GFX1030");
+        return v != nullptr ? (v[0] != '0' ? 1 : 0) : -1;
+    }();
+    if (env == 0) return false;
+    return env == 1 ? true : arch_is_discrete_rdna2();
+}
+
 }  // namespace
 
 bool rdna_q6k_enabled() {
@@ -393,8 +416,22 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
 
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2v, float* y2, int n_out2) {
-    if (!rdna_q6k_enabled() || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
+    const bool full_on = rdna_q6k_enabled();
+    const bool g1030_on = !full_on && rdna_kq_gfx1030_enabled();
+    if ((!full_on && !g1030_on) || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
     if (w2v != nullptr && n_out % 8 != 0) return false;
+    if (g1030_on) {
+        if (w2v != nullptr) {
+            if (type == 13) { /* ncols >= 1 */ }
+            else if (type == 12) { if (ncols < 2) return false; }
+            else if (type == 23) { if (ncols < 4) return false; }
+            else return false;
+        } else {
+            if (type == 12) { if (n_out < 8192 || ncols < 4) return false; }
+            else if (type == 13 || type == 23) { if (n_out < 8192 || ncols < 5) return false; }
+            else return false;
+        }
+    }
     const auto* wb = static_cast<const uint8_t*>(w);
     const auto* w2 = static_cast<const uint8_t*>(w2v);
     const auto* x = static_cast<const Q81*>(xq);
@@ -407,11 +444,11 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
         float* y2c = y2 ? (y2 + (size_t) c0 * n_out2) : nullptr;
         switch (type) {
             case 12:
-                if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
+                if (!g1030_on && ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
                 kq_launch_slice<12>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2);
                 break;
             case 13:
-                if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
+                if (!g1030_on && ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
                 kq_launch_slice<13>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2);
                 break;
             case 23:

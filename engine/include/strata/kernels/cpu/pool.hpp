@@ -208,6 +208,9 @@ public:
     ExpertPool& operator=(const ExpertPool&) = delete;
 
     int workers() const { return n_; }
+    using IdleFn = void (*)(void*, int, int, const std::atomic<bool>&);
+    void idle_start(IdleFn fn, void* ctx);
+    void idle_stop();
     /// What bounded the default worker count (pool_plan.hpp; "" when a count was configured), the physical cores
     /// and logical processors counted - for the start-up line.
     const char* plan_limit() const { return plan_limit_; }
@@ -309,6 +312,10 @@ public:
 private:
     int phase_tasks(int64_t rows) const;
     int tasks_ = 0;
+    IdleFn idle_fn_ = nullptr;
+    void* idle_ctx_ = nullptr;
+    bool idle_live_ = false;
+    std::atomic<bool> idle_halt_{false};
     void worker(int id);
     void drain(int id, ExpertScratch& scratch, uint32_t epoch);
     /// per_worker: one task per worker, task j on worker j (the static slices), none on the host
@@ -318,6 +325,11 @@ private:
     bool static_slices_ = false;
     bool per_worker_ = false;      // this batch's tasks are per worker (written before the publish, read after it)
     bool pf_inflight_ = false;     // a prefetch batch was published and has not been waited for (host only)
+    uint32_t pf_epoch_ = 0;        // that batch's epoch (host only)
+    // The epoch each worker last FINISHED a batch for (written by the worker before it re-parks).  A worker that sleeps through a batch still counts as parked, so "all parked" does not
+    // say that every worker has left a batch that nobody waits for (the prefetch): wait_parked also waits for these to reach pf_epoch_ (issue #35).
+    std::unique_ptr<std::atomic<uint32_t>[]> wack_;
+    bool pf_acked() const;
     std::atomic<bool> pf_abort_{false};
     std::atomic<int> pf_arrive_{0};
     L3Prefetch pfq_;
@@ -398,7 +410,7 @@ private:
     int64_t mrows_ = 0;     // rows of the current multi phase across all its experts (n * FF, then n * H)
     int mtasks_ = 1;        // equal row ranges the phase is cut into
     struct SplitBufMulti {
-        alignas(64) float ff[MAXT][FF];
+        alignas(64) float ff[MAXT][kNativeMaxFF > FF ? kNativeMaxFF : FF];   // native layers: up to kNativeMaxFF rows
         ActQ a2[MAXT];
         alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // plan v0.3 P6: native down activations
     };

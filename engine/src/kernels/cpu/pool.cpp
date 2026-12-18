@@ -28,15 +28,46 @@
 #include <windows.h>
 #include "pool_affinity_win.hpp"
 #else
+#include <dirent.h>
 #include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
+#if defined(__linux__) && defined(__GLIBC__)
+#include <csignal>
+#include <execinfo.h>
+#include <sys/syscall.h>
+#endif
 #include "pool_affinity_linux.hpp"
 #endif
 
 namespace strata::kernels::cpu {
 
 namespace {
+#if defined(__linux__) && defined(__GLIBC__)
+// The stall report (issue #29, #35) can show where every pool thread is: each one is sent SIGUSR2, and its handler writes its own call stack ("module(+offset) [address]", what
+// addr2line -e <module> +offset reads) to stderr.  Not async-signal-safe in theory, and it runs once, just before the abort of a process that is already lost.
+void stall_stack_handler(int) {
+    void* frames[24];
+    const int n = backtrace(frames, 24);
+    char head[64];
+    const int len = std::snprintf(head, sizeof head, "  stack of thread %ld:\n", (long) syscall(SYS_gettid));
+    if (len > 0) { const ssize_t w = write(2, head, (size_t) len); (void) w; }
+    backtrace_symbols_fd(frames, n, 2);
+}
+void dump_thread_stacks(std::vector<std::thread>& threads) {
+    struct sigaction sa{};
+    sa.sa_handler = stall_stack_handler;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGUSR2, &sa, nullptr) != 0) return;
+    for (auto& t : threads) {
+        if (!t.joinable()) continue;
+        pthread_kill(t.native_handle(), SIGUSR2);
+        usleep(150000);   // one thread at a time: the handlers' lines do not mix
+    }
+}
+#else
+void dump_thread_stacks(std::vector<std::thread>&) {}
+#endif
 // STRATA_POOL_UMWAIT=<TSC cycles> (experimental, x86 WAITPKG only): a parked worker waits with UMONITOR/UMWAIT on the
 // epoch's cache line instead of spinning on _mm_pause.  It wakes when the host publishes (a write to that line) or
 // after the cycles, in the light C0.1 state; on a laptop the CPU then gives back the power the spin took, which the
@@ -72,6 +103,8 @@ uint64_t umwait_escalate() {
     return c;
 }
 
+// fork (7f8af6e1b): the idle-work batch (idle_start); upstream took 7 (STRATA_POOL_DEP), 8 (run_range), 9 (prefetch)
+constexpr int kIdleMode = 10;
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
@@ -798,6 +831,37 @@ void ExpertPool::diag(std::FILE* f) const {
     std::fprintf(f, "; host %s", hn);
     if (hs >= 0) std::fprintf(f, " %d", hs);
     std::fprintf(f, " for %lld ms\n", (long long) (now_ms() - hstate_ms_.load()));
+#if defined(__linux__)
+    // the kernel's view of every thread of the process (no debugger needed): tid, name, run state (R running, S sleeping, D disk wait), the CPU it last ran on and what
+    // it waits in: a worker that spins shows R, one in the futex of the sleep shows S / futex_wait_queue (issue #35, the pool_tasks_test stall)
+    if (DIR* d = opendir("/proc/self/task")) {
+        std::fprintf(f, "  threads [tid name state cpu wchan]:");
+        while (const dirent* de = readdir(d)) {
+            if (de->d_name[0] == '.') continue;
+            char path[96], line[512] = {0}, wchan[64] = {0};
+            std::snprintf(path, sizeof path, "/proc/self/task/%s/stat", de->d_name);
+            if (std::FILE* sf = std::fopen(path, "r")) { if (!std::fgets(line, sizeof line, sf)) line[0] = 0; std::fclose(sf); }
+            std::snprintf(path, sizeof path, "/proc/self/task/%s/wchan", de->d_name);
+            if (std::FILE* wf = std::fopen(path, "r")) { if (!std::fgets(wchan, sizeof wchan, wf)) wchan[0] = 0; std::fclose(wf); }
+            const char* lp = std::strchr(line, '(');
+            const char* rp = std::strrchr(line, ')');             // "tid (name) S ...": the name can hold spaces, so the fields are counted from the last ')'
+            char name[20] = {0};
+            if (lp != nullptr && rp != nullptr && rp > lp) std::snprintf(name, sizeof name, "%.*s", (int) (std::min<std::ptrdiff_t>(rp - lp - 1, 15)), lp + 1);
+            char state = '?';
+            int cpu = -1;
+            if (rp != nullptr && rp[1] == ' ') {
+                state = rp[2];
+                int field = 3;                                   // field 3 is the state; the CPU is field 39
+                const char* q = rp + 2;
+                while (*q != 0 && field < 39) { if (*q == ' ') ++field; ++q; }
+                if (*q != 0) cpu = std::atoi(q);
+            }
+            std::fprintf(f, " [%s %s %c cpu%d %s]", de->d_name, name, state, cpu, wchan[0] ? wchan : "-");
+        }
+        std::fprintf(f, "\n");
+        closedir(d);
+    }
+#endif
 }
 
 ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity affinity, int tasks)
@@ -913,6 +977,8 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     dg_w_.reset(new DiagW[(size_t) n_ + 1]);
     wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
     for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);
+    wack_.reset(new std::atomic<uint32_t>[(size_t) n_]);
+    for (int i = 0; i < n_; ++i) wack_[(size_t) i].store(0);
     hstate_ms_.store(now_ms());
     g_diag_pool.store(this);
     strata::core::diag_pool_fn().store(&diag_active_pool);
@@ -1033,6 +1099,7 @@ void ExpertPool::diag_pool_print(const char* why) {
 }
 
 ExpertPool::~ExpertPool() {
+    idle_stop();
     if (diag_pool_on() && dg_calls_ > 0) diag_pool_print("end");
     const ExpertPool* self = this;
     g_diag_pool.compare_exchange_strong(self, nullptr);
@@ -1124,6 +1191,7 @@ void ExpertPool::worker(int id) {
         wstate_[(size_t) id].store(kBetween, std::memory_order_relaxed);
         drain(id, scratch_[(size_t) id], seen);
         wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
+        wack_[(size_t) id].store(seen, std::memory_order_release);   // this batch is over for this worker (before it counts as parked again)
         parked_of(id).fetch_add(1, std::memory_order_acq_rel);   // back at the park
     }
 }
@@ -1149,6 +1217,12 @@ int ExpertPool::claim_slice(uint32_t epoch, int slice) {
         if (ns.head.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire))
             return ns.base + (int) i;                                // the description is stable from here
     }
+}
+
+bool ExpertPool::pf_acked() const {
+    for (int i = 0; i < n_; ++i)
+        if ((int32_t) (wack_[(size_t) i].load(std::memory_order_acquire) - pf_epoch_) < 0) return false;   // (epochs wrap: the difference decides)
+    return true;
 }
 
 uint32_t ExpertPool::parked_count() const {
@@ -1228,7 +1302,10 @@ void ExpertPool::wait_parked(const char* what) {
     } pf_end{this};
     uint32_t spins = 0;
     std::chrono::steady_clock::time_point t0{};
-    while (parked_count() != (uint32_t) n_) {
+    // 'every worker parked' is not enough while a prefetch is in flight (issue #35): nobody waits for that batch, a worker that slept through its publish still counts as parked, wakes
+    // late, and would then run the prefetch's all-workers barrier with the abort flag already cleared below (pool_tasks_test stalled 6 of 6 on a 13900K, always in prefetch_task).
+    // So the host also waits until every worker has finished that batch; the abort flag keeps a late worker from doing the work of it.
+    while (parked_count() != (uint32_t) n_ || (pf_inflight_ && !pf_acked())) {
         strata_cpu_pause();
         if ((++spins & 1023u) != 0) continue;
         const auto now = std::chrono::steady_clock::now();
@@ -1237,6 +1314,8 @@ void ExpertPool::wait_parked(const char* what) {
             std::fprintf(stderr, "strata: the CPU expert pool stalled %s (%u of %d workers parked)%s - stopping the engine "
                                  "so the server can start it again (issue #29)\n",
                          what, parked_count(), n_, numa_counters().c_str());
+            dump_thread_stacks(threads_);   // where each pool thread is (Linux, glibc): the host thread is the one that prints this, its own place is the wait above
+            diag(stderr);   // every worker's state (parked, sleeping, draining, or the job it runs), the host's, the batch counters and the mode: what a stall report needs (issue #29, #35)
             strata::core::release_gpu_waits(stderr);   // #267: the GPU may be spinning on this layer's flag
             std::fflush(stderr);
             std::abort();
@@ -1264,6 +1343,8 @@ void ExpertPool::wait_done(int n) {
             std::fprintf(stderr, "strata: the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked%s - "
                                  "stopping the engine so the server can start it again (issue #29)\n",
                          d, n, parked_count(), n_, numa_counters().c_str());
+            dump_thread_stacks(threads_);
+            diag(stderr);   // as above
             strata::core::release_gpu_waits(stderr);   // #267
             std::fflush(stderr);
             std::abort();
@@ -1277,7 +1358,7 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;   // 149-cold: same types and rows
     if (mode_ == 5 && q2_native_kernels(nfmt->gu_type)) {
         // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
-        thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
+        thread_local float gbuf[MAXT][kNativeMaxFF > FF ? kNativeMaxFF : FF], ubuf[MAXT][kNativeMaxFF > FF ? kNativeMaxFF : FF];
         float* gp[MAXT];
         float* up[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
@@ -1334,11 +1415,13 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         if (!sliced) ci = claim(epoch);
         if (ci < 0) break;
         const uint32_t i = (uint32_t) ci;
-        const bool dg_task = diag_pool_on() && mode_ >= 5;
+        const bool dg_task = diag_pool_on() && mode_ >= 5 && mode_ != kIdleMode;
         const int64_t dg_t0 = dg_task ? now_ns() : 0;
         if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
-        if (mode_ == 0) {
+        if (mode_ == kIdleMode) {
+            idle_fn_(idle_ctx_, (int) i, n_, idle_halt_);
+        } else if (mode_ == 0) {
             const ExpertJob& j = jobs_[i];
             s2_expert_vnni_q(j.blob, *j.act, j.out, scratch);
         } else if (mode_ == 1) {
@@ -1411,6 +1494,34 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     }
 }
 
+void ExpertPool::idle_start(IdleFn fn, void* ctx) {
+    idle_stop();
+    if (n_ <= 0 || fn == nullptr) return;
+    wait_parked("before idle work");
+    idle_fn_ = fn; idle_ctx_ = ctx;
+    idle_halt_.store(false, std::memory_order_relaxed);
+    mode_ = kIdleMode; njobs_ = n_;
+    per_worker_ = false;
+    begin_batch(n_);
+    idle_live_ = true;
+}
+
+void ExpertPool::idle_stop() {
+    if (!idle_live_) return;
+    idle_halt_.store(true, std::memory_order_release);
+    uint64_t h = head_.load(std::memory_order_acquire);
+    uint32_t claimed = 0;
+    for (;;) {
+        const uint32_t n = (uint32_t) (h >> 16) & 0xffffu, i = (uint32_t) h & 0xffffu;
+        claimed = (i < n) ? i : n;
+        if (i >= n || head_.compare_exchange_weak(h, (h & ~uint64_t(0xffffu)) | n, std::memory_order_acq_rel)) break;
+    }
+    wait_done((int) claimed);
+    wait_parked("after idle work");
+    idle_live_ = false;
+    mode_ = 0;
+}
+
 // BW-G: task i of a mode-7 batch (see DepExpert in pool.hpp): i < nb * k_gu = gate/up rows, then down rows.
 void ExpertPool::dep_task(int i) {
     const NativeFmt& f = *nfmt_;
@@ -1465,6 +1576,7 @@ void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
 }
 
 void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
+    idle_stop();
     const bool dg = diag_pool_on() && (mode == 5 || mode == 6 || mode == 7);
     const int64_t dg_a = dg ? now_ns() : 0;
     wait_parked("before a phase");
@@ -1498,6 +1610,7 @@ void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
 }
 
 void ExpertPool::run_split(ExpertJob* jobs, int n) {
+    idle_stop();
     if (n <= 0) return;
     if (n > kMaxSplit || n_ == 1 || expert_oracle_q8_0_enabled()) { run(jobs, n); return; }
     const auto t0 = std::chrono::steady_clock::now();
@@ -1518,6 +1631,7 @@ int ExpertPool::phase_tasks(int64_t rows) const {
 }
 
 void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
+    idle_stop();
     if (n <= 0) return;
     if (n > kMaxSplitMulti || expert_oracle_q8_0_enabled()) {
         // one token at a time through the single-token path (the oracle contract has no multi kernel)
@@ -1557,6 +1671,7 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
 }
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
+    idle_stop();
     if (n <= 0) return;
     const auto t0 = std::chrono::steady_clock::now();
     // more distinct experts than buffers: run them in batches
@@ -1619,6 +1734,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
 
 void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row) {
     if (!static_slices_ || q.router == nullptr || q.nt <= 0 || q.top <= 0 || !q.blob) return;
+    idle_stop();
     wait_parked("before a prefetch");
     pfq_ = q;
     pf_x_.assign(x, x + (size_t) q.nt * (size_t) q.n_embd);
@@ -1629,7 +1745,7 @@ void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_
     njobs_ = n_;
     per_worker_ = true;
     pf_inflight_ = true;
-    (void) begin_batch(n_);   // not waited for: the next batch of any kind stops it (wait_parked)
+    pf_epoch_ = begin_batch(n_);   // not waited for: the next batch of any kind stops it (wait_parked), which also waits for every worker to have finished it
 }
 
 void ExpertPool::prefetch_task(int j) {
@@ -1743,6 +1859,7 @@ void ExpertPool::prefetch_task(int j) {
 }
 
 void ExpertPool::run(ExpertJob* jobs, int n) {
+    idle_stop();
     if (n <= 0) return;
     if (n_ == 1) {   // no workers: run inline, so a single-core machine still produces a token
         for (int i = 0; i < n; ++i) s2_expert_vnni_q(jobs[i].blob, *jobs[i].act, jobs[i].out, scratch_[0]);

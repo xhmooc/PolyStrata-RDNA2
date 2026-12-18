@@ -21,6 +21,7 @@ bool supported(int) { return false; }
 bool fits(int, int64_t) { return false; }
 Nvfp4Mode nvfp4_mode() { return Nvfp4Mode::FP16; }
 bool fp4_activations(int) { return false; }
+bool direct_blobs(int, bool) { return false; }   // FORK: the gfx103x per-expert blob reads (STRATA_PF_DIRECT) need the MMQ build
 void quantize(const float*, const int32_t*, void*, int, int64_t, int64_t, int64_t, void*, float*) { absent("mmq::quantize"); }
 void quantize_scatter(const float*, const int32_t*, const int32_t*, void*, int, int64_t, int64_t, int64_t, int, void*) {
     absent("mmq::quantize_scatter");

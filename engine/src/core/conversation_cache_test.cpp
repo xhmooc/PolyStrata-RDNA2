@@ -28,6 +28,21 @@ void check(bool value, const char* description) {
     ++checks;
     if (!value) { std::fprintf(stderr, "FAIL: %s\n", description); std::exit(1); }
 }
+// A host whose free RAM is `base` plus the share (num/den) of the bytes the cache has dropped that the allocator has
+// handed back so far: release() is what hands them back.
+struct Host {
+    ConversationCache& cache;
+    size_t start;
+    uint64_t base;
+    unsigned num, den;
+    size_t released = 0;
+    uint64_t returned = 0;
+    uint64_t cap = UINT64_MAX;   // the most the allocator will hand back in all
+    uint64_t noise = 0;          // free RAM another process takes from the second release on
+    std::optional<uint64_t> available() const { return base + returned - (released >= 2 ? noise : 0); }
+    auto available_fn() { return [this] { return available(); }; }
+    auto release_fn() { return [this] { ++released; returned = std::min<uint64_t>((start - cache.bytes()) * num / den, cap); }; }
+};
 SavedConversation image(std::initializer_list<int32_t> ids, bool cvec = true) {
     SavedConversation s;
     s.live.ids = ids;
@@ -504,6 +519,93 @@ int main() {
         check(cache.best(b, {}, true).tokens == 0 && cache.best(a, {}, true).tokens == 3, "B evicted before A");
         check(cache.evictions() == 1, "eviction counter");
     }
+    {   // the physical-RAM gate of the parking path: a full cache gives RAM back until the snapshot fits
+        const size_t one = image({1,2,3}).bytes();
+        const uint64_t floor = 1000;
+        ConversationCache cache(one * 8, 8);
+        for (int32_t k = 1; k <= 4; ++k) check(cache.put(image({k,2,3})), "parked");
+        Host host{cache, cache.bytes(), floor + one, 1, 1};   // one conversation's worth of room beside the floor
+        size_t evicted = 0;
+        check(!conversation_memory_admit(host.available(), one * 3, floor), "the plain check refuses a snapshot of three");
+        check(cache.admit_ram(host.available_fn(), host.release_fn(), one, floor, evicted) && evicted == 0 &&
+              host.released == 0 && cache.size() == 4, "a snapshot that fits beside the floor evicts nothing");
+        check(cache.admit_ram(host.available_fn(), host.release_fn(), one * 3, floor, evicted) && evicted == 2 &&
+              host.released == 3 && cache.size() == 2 && cache.evictions() == 2, "two conversations give back what is missing");
+        check(cache.best(std::vector<int32_t>{1,2,3,0}, {}, true).tokens == 0 &&
+              cache.best(std::vector<int32_t>{2,2,3,0}, {}, true).tokens == 0, "the oldest two are the ones gone");
+        check(cache.best(std::vector<int32_t>{3,2,3,0}, {}, true).tokens == 3 &&
+              cache.best(std::vector<int32_t>{4,2,3,0}, {}, true).tokens == 3, "the newest two stay parked");
+        ConversationCache edge(one * 8, 8);
+        for (int32_t k = 1; k <= 4; ++k) check(edge.put(image({k,2,3})), "parked");
+        Host edge_host{edge, edge.bytes(), floor, 1, 1};
+        evicted = 0;
+        check(edge.admit_ram(edge_host.available_fn(), edge_host.release_fn(), one + 1, floor, evicted) && evicted == 2,
+              "one byte past a conversation takes the next one");
+        ConversationCache low(one * 8, 8);
+        for (int32_t k = 1; k <= 4; ++k) check(low.put(image({k,2,3})), "parked");
+        Host low_host{low, low.bytes(), floor - one / 2, 1, 1};   // already under the floor, and the figure is read again
+        evicted = 0;
+        check(low.admit_ram(low_host.available_fn(), low_host.release_fn(), one, floor, evicted) && evicted == 2,
+              "RAM given back can lift a host that is under the floor");
+    }
+    {   // the RAM a conversation held does not all come back at once: the gate goes on until the snapshot fits
+        const size_t one = image({1,2,3}).bytes();
+        const uint64_t floor = 1000;
+        ConversationCache half(one * 8, 8);
+        for (int32_t k = 1; k <= 6; ++k) check(half.put(image({k,2,3})), "parked");
+        Host half_host{half, half.bytes(), floor + one, 1, 2};   // half of each conversation's bytes come back
+        size_t evicted = 0;
+        check(half.admit_ram(half_host.available_fn(), half_host.release_fn(), one * 3, floor, evicted) && evicted == 4 &&
+              half.size() == 2, "conversations whose RAM half comes back take four to cover two");
+        ConversationCache slow(one * 8, 8);
+        for (int32_t k = 1; k <= 7; ++k) check(slow.put(image({k,2,3})), "parked");
+        Host slow_host{slow, slow.bytes(), floor + one, 1, 5};   // a fifth of each conversation's bytes come back
+        evicted = 0;
+        check(slow.admit_ram(slow_host.available_fn(), slow_host.release_fn(), one * 2, floor, evicted) && evicted == 5 &&
+              slow.size() == 2, "a conversation that gives back little is still worth another when it helps");
+        ConversationCache noisy(one * 8, 8);
+        for (int32_t k = 1; k <= 6; ++k) check(noisy.put(image({k,2,3})), "parked");
+        Host noisy_host{noisy, noisy.bytes(), floor + one, 1, 1, 0, 0, UINT64_MAX, one + one / 2};   // another process takes RAM meanwhile
+        evicted = 0;
+        check(!conversation_memory_admit(noisy_host.available(), one * 3, floor), "the plain check refuses a snapshot of three");
+        check(noisy.admit_ram(noisy_host.available_fn(), noisy_host.release_fn(), one * 3, floor, evicted) && evicted == 4 &&
+              noisy.size() == 2, "free RAM that falls after an eviction does not end the loop while more can leave");
+        ConversationCache kept(one * 8, 8);
+        for (int32_t k = 1; k <= 4; ++k) check(kept.put(image({k,2,3})), "parked");
+        Host kept_host{kept, kept.bytes(), floor + one, 0, 1};   // the allocator keeps it all
+        evicted = 0;
+        check(!kept.admit_ram(kept_host.available_fn(), kept_host.release_fn(), one * 3, floor, evicted) && evicted == 4 &&
+              kept.size() == 0, "when no RAM comes back the conversations that may leave are all it can cost");
+    }
+    {   // make_room dropped the last parked conversation just before the gate and the allocator still holds it
+        const size_t one = image({1,2,3}).bytes();
+        const uint64_t floor = 1000;
+        ConversationCache cache(one * 8, 8);
+        check(cache.put(image({1,2,3})), "parked");
+        Host host{cache, cache.bytes(), floor, 1, 1};
+        check(cache.evict_oldest() && cache.size() == 0, "make_room drops it");
+        size_t evicted = 0;
+        check(cache.admit_ram(host.available_fn(), host.release_fn(), one, floor, evicted) && evicted == 0 && host.released == 1,
+              "one release before any further eviction shows the RAM");
+    }
+    {   // when eviction cannot help, nothing is evicted and the snapshot is refused as before
+        const size_t one = image({1,2,3}).bytes();
+        const uint64_t floor = 1000;
+        ConversationCache cache(one * 8, 8);
+        for (int32_t k = 1; k <= 3; ++k) check(cache.put(image({k,2,3})), "parked");
+        Host host{cache, cache.bytes(), floor, 1, 1};
+        size_t evicted = 0;
+        check(!cache.admit_ram(host.available_fn(), host.release_fn(), one * 3 + 1, floor, evicted) && evicted == 0 &&
+              host.released == 1 && cache.size() == 3 && cache.evictions() == 0, "a shortfall beyond what is parked evicts nothing");
+        check(!cache.admit_ram([] { return std::optional<uint64_t>(); }, host.release_fn(), one, floor, evicted) && evicted == 0 &&
+              cache.size() == 3, "no free-RAM figure: nothing is evicted");
+        check(cache.admit_ram(host.available_fn(), host.release_fn(), one * 3, floor, evicted) && evicted == 3 && cache.size() == 0,
+              "a shortfall of everything takes everything");
+        Host empty{cache, cache.bytes(), floor, 1, 1};
+        evicted = 0;
+        check(!cache.admit_ram(empty.available_fn(), empty.release_fn(), one, floor, evicted) && evicted == 0 && !cache.evict_oldest(),
+              "an empty cache has nothing to give");
+    }
     {
         // evict_oldest(): the physical-RAM admission gate in generate.cpp frees parked conversations
         // one at a time and re-checks the host's free memory, so this has to be exactly the oldest-first
@@ -566,7 +668,7 @@ int main() {
         check(cache.best(std::vector<int64_t>{1}, {}, true).tokens == 0, "short prompt cannot match");
         check(cache.best(std::vector<int64_t>{}, {}, true).tokens == 0, "empty prompt cannot match");
         cache.put(image({1, 2, 3}));
-        check(cache.best(a, {}, true).index == 1, "ties prefer most recently parked");
+        check(cache.best(a, {}, true).index == 0 && cache.size() == 1, "an equal snapshot replaces the older one (the newest serves)");
     }
     {
         auto s = image({1, 2, 3});
@@ -726,9 +828,11 @@ int main() {
             return std::pair<int64_t, int64_t>(a_found, b_found);
         };
         const auto baseline = replay(false, false);
-        check(baseline.first == 14 && baseline.second == 0, "baseline: A returns to its prompt-read state, B to nothing (as measured)");
+        // (measured before live-prefix supersession: B found nothing; the older parks of one conversation no longer
+        // fill the slots, so B's copy at 15 tokens survives to its third turn)
+        check(baseline.first == 14 && baseline.second == 15, "baseline: A returns to its prompt-read state, B to its last park");
         const auto parks_only = replay(true, false);
-        check(parks_only.first == 17 && parks_only.second == 0, "slot parks alone: A whole, B's copy evicted by a stale initial image");
+        check(parks_only.first == 17 && parks_only.second == 17, "slot parks alone: A whole, B whole (its stale initial image no longer evicts it)");
         const auto both = replay(true, true);
         check(both.first == 17 && both.second == 17, "slot parks + checkpoints back: both return whole");
     }
@@ -785,8 +889,9 @@ int main() {
         check(cache.parked_prefix_tokens({1, 2, 3, 4, 60, 70, 71}, {}, chain, true) == 5,
               "an appended tail keeps the reported depth at the parked one");
         SavedConversation no_cp = image({1, 2, 3, 9});
-        check(cache.put(std::move(no_cp)) && cache.parked_prefix_tokens({1, 2, 3, 9}, {}, {}, true) == 0,
-              "an entry without checkpoints is never reported");
+        check(cache.put(std::move(no_cp)) && cache.parked_prefix_tokens({1, 2, 3, 9}, {}, {}, true) == 4 &&
+              cache.parked_prefix_tokens({1, 2, 3, 8}, {}, {}, true) == 0,
+              "an entry without checkpoints is reported by its live length, only when the state extends it");
     }
     {
         // borrowing: a NEW conversation that starts with a checkpoint inside a parked one (a sibling subagent with
@@ -1125,6 +1230,26 @@ int main() {
         check(slots.put(std::move(p4)) && !slots.make_room(one) && slots.size() == 1 && slots.evictions() == 0,
               "one slot, held by a pin: refused, nothing evicted");
     }
+    {   // successive extensions of one conversation with every slot full: nothing is spilled; two conversations: the evicted one is
+        const size_t one = image({1,2,3}).bytes();
+        ConversationCache c(one * 8, 3);
+        std::vector<SavedConversation> sunk;
+        c.set_evict_sink([&](SavedConversation&& s) { sunk.push_back(std::move(s)); });
+        std::vector<int32_t> ids = {1,2,3};
+        for (int turn = 0; turn < 12; ++turn) {
+            ids.push_back(100 + turn);
+            { auto im = image({1}); im.live.ids = ids; check(c.put(std::move(im)), "an extension parks"); }
+        }
+        check(c.size() == 1 && sunk.empty() && c.evictions() == 0 && c.superseded() == 11,
+              "twelve turns of one conversation: one snapshot parked, nothing spilled");
+        ConversationCache d(one * 8, 2);
+        std::vector<SavedConversation> sunk2;
+        d.set_evict_sink([&](SavedConversation&& s) { sunk2.push_back(std::move(s)); });
+        check(d.put(image({1,2,3})) && d.put(image({4,5,6})) && d.put(image({7,8,9})) && sunk2.size() == 1 &&
+              sunk2[0].live.ids == std::vector<int32_t>({1,2,3}), "different conversations: the evicted one still spills");
+        check(d.put(image({4,5,6,7})) && d.size() == 2 && sunk2.size() == 1, "the extension replaces its own prefix, evicts no other");
+        check(d.parked_prefix_tokens(std::vector<int32_t>{7,8,9,1}, {}, {}, true) == 3, "park-gain sees the prefix entry");
+    }
     {   // P2: an evicted conversation goes to the sink (the SSD tier), whole; superseded copies and clear() do not
         const size_t one = image({1,2,3}).bytes();
         ConversationCache c(one * 2, 4);
@@ -1139,8 +1264,10 @@ int main() {
         auto chained = image({7,8,9,10});
         chained.checkpoints.push_back(ConversationCheckpoint{});
         chained.checkpoints.back().ids = {7,8,9};
-        check(c.drop_superseded(chained.live.ids, chained.live.imgs, chained.checkpoints, true) == 0 && sunk.size() == 2,
-              "(a parked entry with no checkpoint is never superseded)");
+        std::vector<size_t> gone;
+        check(c.drop_superseded(chained.live.ids, chained.live.imgs, chained.checkpoints, true, &gone) == 1 && sunk.size() == 2 &&
+              gone == std::vector<size_t>({3}) && c.size() == 0,
+              "a parked entry whose live tokens the new snapshot extends is dropped, never handed to the sink");
         c.put(image({11,12,13}));
         const size_t before = sunk.size();
         check(c.clear() > 0 && sunk.size() == before, "#879's clear() hands nothing over");
