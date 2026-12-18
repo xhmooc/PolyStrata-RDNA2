@@ -54,6 +54,9 @@ if(STRATA_BUILD_TESTS)
     target_include_directories(poly_metal_compat_fp16_test PRIVATE metal/include)
     add_test(NAME poly_metal_compat_fp16_test COMMAND poly_metal_compat_fp16_test)
   endif()
+  add_executable(poly_serve_hold_test src/poly/serve_hold_test.cpp)
+  target_include_directories(poly_serve_hold_test PRIVATE include src/poly)
+  add_test(NAME poly_serve_hold_test COMMAND poly_serve_hold_test)
 
 endif()
 
@@ -102,6 +105,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_basinkv_host_test src/poly/basinkv_host_test.cpp src/poly/basinkv.cpp)
   target_compile_definitions(poly_basinkv_host_test PRIVATE STRATA_BASINKV_HOST_ONLY=1)
   add_test(NAME poly_basinkv_host_test COMMAND poly_basinkv_host_test)
+  add_executable(poly_cuda_tc_test src/kernels/cuda_tc_test.cpp)
+  target_include_directories(poly_cuda_tc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  add_test(NAME poly_cuda_tc_test COMMAND poly_cuda_tc_test)
 endif()
 
 # Shared prepared-input GDN recurrence on the tensor cores (gdn_mma_tiles.cuh has the tiles it takes from llama.cpp's
@@ -412,6 +418,129 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                            ${_strata_poly_driver}
                                            Threads::Threads)
   _strata_poly_attach_stack(strata-poly)
+  set(STRATA_KVMEM_SOURCE_DIR "" CACHE PATH "Optional portable KVMem core source directory")
+  if(STRATA_KVMEM_SOURCE_DIR)
+    if(NOT (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
+      message(FATAL_ERROR "The opt-in qwen35moe KVMem adapter requires CUDA or HIP")
+    endif()
+    if(NOT EXISTS "${STRATA_KVMEM_SOURCE_DIR}/include/kvmem/memory_contract.hpp")
+      message(FATAL_ERROR "STRATA_KVMEM_SOURCE_DIR must name the portable kvmem/ directory")
+    endif()
+    add_subdirectory("${STRATA_KVMEM_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/kvmem-core" EXCLUDE_FROM_ALL)
+    if(STRATA_ENABLE_HIP)
+      # The portable core's query scorer is a CUDA source; the wave32 RDNA backend compiles it through the
+      # same hip_compat headers as src/poly's kernels, so it needs no CUDA toolkit.
+      set(_strata_kvmem_recall "${STRATA_KVMEM_SOURCE_DIR}/src/cuda/page_softmax.cu")
+      set_source_files_properties(${_strata_kvmem_recall} PROPERTIES LANGUAGE HIP)
+      add_library(kvmem_recall_hip OBJECT ${_strata_kvmem_recall})
+      target_include_directories(kvmem_recall_hip PRIVATE "${STRATA_KVMEM_SOURCE_DIR}/include"
+                                                           ${_strata_gpu_include_directories})
+      target_compile_definitions(kvmem PUBLIC KVMEM_PAGE_SOFTMAX_CUDA=1)
+      target_link_libraries(kvmem_recall_hip PRIVATE ${_strata_gpu_runtime_target})
+      target_sources(kvmem PRIVATE $<TARGET_OBJECTS:kvmem_recall_hip>)
+      target_link_libraries(kvmem PUBLIC hip::host)
+    else()
+      kvmem_enable_cuda_recall()
+      # The native worker always supplies a real eager producer stream.
+      target_compile_definitions(kvmem-recall-cuda PRIVATE KVMEM_CUDA_CHECK_STREAM_CONTEXT=1)
+      target_link_libraries(kvmem INTERFACE CUDA::cuda_driver)
+    endif()
+    target_sources(strata-poly PRIVATE src/poly/kvmem.cpp src/poly/kvmem_sessions.cpp src/poly/kvmem_capture.cu
+                                      src/poly/kvmem_layerwise.cpp)
+    # These two translation units only assume a 32-lane wave. Build them in
+    # the supported Windows RDNA bundles, then check the selected device at load.
+    set(_q4_hip_solo OFF)
+    if(WIN32 AND STRATA_ENABLE_HIP AND CMAKE_HIP_ARCHITECTURES MATCHES "(^|;)gfx(110[012]|120[01])($|;)")
+      set(_q4_hip_solo ON)
+      set_source_files_properties(src/poly/qwen4_solo.cu src/poly/qwen4_batch.cu PROPERTIES LANGUAGE HIP)
+      target_compile_definitions(strata-poly PRIVATE KVMEM_Q4_HIP_SOLO=1)
+    endif()
+    if(WIN32 AND (STRATA_ENABLE_CUDA OR _q4_hip_solo))
+      target_sources(strata_poly_kernels PRIVATE src/poly/qwen4_solo.cu)
+      add_executable(poly_qwen4_solo_test EXCLUDE_FROM_ALL src/poly/qwen4_solo_test.cpp)
+      target_include_directories(poly_qwen4_solo_test PRIVATE include ${_strata_gpu_include_directories})
+      target_link_libraries(poly_qwen4_solo_test PRIVATE strata_poly_kernels ${_strata_gpu_runtime_target})
+
+      # Use the same candidate and transport kernels for the worker and device checks.
+      add_library(strata_poly_qwen4_batch OBJECT src/poly/qwen4_batch.cu)
+      target_compile_definitions(strata_poly_qwen4_batch PRIVATE STRATA_KVMEM=1)
+      target_include_directories(strata_poly_qwen4_batch PRIVATE include ${_strata_gpu_include_directories})
+      target_link_libraries(strata_poly_qwen4_batch PRIVATE ${_strata_gpu_runtime_target})
+      if(MSVC AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+        # CUDA 13 CUB uses the conforming preprocessor.
+        target_compile_options(strata_poly_qwen4_batch PRIVATE -Xcompiler=/Zc:preprocessor -Xcompiler=/utf-8)
+      endif()
+      target_sources(strata-poly PRIVATE $<TARGET_OBJECTS:strata_poly_qwen4_batch>)
+      add_executable(poly_qwen4_batch_test EXCLUDE_FROM_ALL src/poly/qwen4_batch_test.cpp
+        $<TARGET_OBJECTS:strata_poly_qwen4_batch>)
+      target_compile_definitions(poly_qwen4_batch_test PRIVATE STRATA_KVMEM=1)
+      target_include_directories(poly_qwen4_batch_test PRIVATE include ${_strata_gpu_include_directories})
+      target_link_libraries(poly_qwen4_batch_test PRIVATE ${_strata_gpu_runtime_target})
+      if(_q4_hip_solo)
+        target_compile_definitions(strata_poly_qwen4_batch PRIVATE KVMEM_Q4_HIP_SOLO=1)
+        target_link_libraries(poly_qwen4_solo_test PRIVATE strata_kernels strata_quant)
+      endif()
+    endif()
+    if(STRATA_ENABLE_HIP)
+      set_source_files_properties(src/poly/kvmem_capture.cu PROPERTIES LANGUAGE HIP)
+    endif()
+    target_compile_definitions(strata-poly PRIVATE STRATA_KVMEM=1)
+    target_link_libraries(strata-poly PRIVATE kvmem)
+    if(STRATA_ENABLE_CUDA AND EXISTS "${STRATA_KVMEM_SOURCE_DIR}/tests/layerwise_scoring_cuda_test.cpp")
+      # Exercise the common GPU/CPU numerical oracle with this worker's
+      # producer-stream validation and toolkit. Run explicitly on a CUDA host.
+      add_executable(poly_kvmem_layerwise_scoring_test EXCLUDE_FROM_ALL
+        "${STRATA_KVMEM_SOURCE_DIR}/tests/layerwise_scoring_cuda_test.cpp")
+      target_link_libraries(poly_kvmem_layerwise_scoring_test PRIVATE kvmem CUDA::cudart)
+    endif()
+    add_executable(poly_kvmem_layerwise_test tools/poly_kvmem_layerwise_test.cpp)
+    target_link_libraries(poly_kvmem_layerwise_test PRIVATE kvmem)
+    add_executable(poly_kvmem_history_test tools/poly_kvmem_history_test.cpp)
+    target_link_libraries(poly_kvmem_history_test PRIVATE kvmem)
+    add_executable(poly_kvmem_sessions_test tools/poly_kvmem_sessions_test.cpp)
+    target_link_libraries(poly_kvmem_sessions_test PRIVATE kvmem)
+    if(NOT TARGET poly_serve_hold_test)
+      add_executable(poly_serve_hold_test src/poly/serve_hold_test.cpp)
+      target_include_directories(poly_serve_hold_test PRIVATE include src/poly)
+      add_test(NAME poly_serve_hold_test COMMAND poly_serve_hold_test)
+    endif()
+    add_executable(poly_kvmem_kernel_test tools/poly_kvmem_kernel_test.cpp src/poly/kernels.cu src/poly/kvmem_capture.cu)
+    target_include_directories(poly_kvmem_kernel_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+    target_link_libraries(poly_kvmem_kernel_test PRIVATE strata_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    enable_testing()
+    add_test(NAME poly_kvmem_layerwise_test COMMAND poly_kvmem_layerwise_test)
+    add_test(NAME poly_kvmem_kernel_test COMMAND poly_kvmem_kernel_test)
+    add_test(NAME poly_kvmem_history_test COMMAND poly_kvmem_history_test)
+    add_test(NAME poly_kvmem_sessions_test COMMAND poly_kvmem_sessions_test)
+    # These explicit qualification targets exercise the same native implementation as strata-poly.
+    get_target_property(_poly_kvmem_sources strata-poly SOURCES)
+    list(REMOVE_ITEM _poly_kvmem_sources src/poly/main.cpp)
+    set(_poly_kvmem_tests poly_elastic_test poly_kvmem_mtp_test poly_gemma_kvmem_test poly_kvmem_snapshot_test)
+    if(_q4_hip_solo)
+      list(APPEND _poly_kvmem_tests poly_qwen4_solo_replay_test)
+    endif()
+    if(STRATA_ENABLE_CUDA)
+      list(APPEND _poly_kvmem_tests poly_kvmem_layerwise_model_test)
+    endif()
+    foreach(_test IN LISTS _poly_kvmem_tests)
+      if(_test STREQUAL "poly_qwen4_solo_replay_test")
+        add_executable(${_test} EXCLUDE_FROM_ALL src/poly/qwen4_solo_replay_test.cpp ${_poly_kvmem_sources})
+      elseif(_test STREQUAL "poly_elastic_test" OR _test STREQUAL "poly_kvmem_mtp_test")
+        add_executable(${_test} tools/${_test}.cpp ${_poly_kvmem_sources})
+      else()
+        add_executable(${_test} EXCLUDE_FROM_ALL tools/${_test}.cpp ${_poly_kvmem_sources})
+      endif()
+      target_compile_definitions(${_test} PRIVATE STRATA_KVMEM=1)
+      if(_q4_hip_solo)
+        target_compile_definitions(${_test} PRIVATE KVMEM_Q4_HIP_SOLO=1)
+      endif()
+      target_include_directories(${_test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+      target_link_libraries(${_test} PRIVATE kvmem strata_poly_kernels strata_poly_mmq strata_kernels strata_spec strata_quant
+        ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target} ${_strata_poly_driver} Threads::Threads)
+      _strata_poly_attach_stack(${_test})
+    endforeach()
+    target_compile_definitions(poly_elastic_test PRIVATE STRATA_ELASTIC_TESTING=1)
+  endif()
   # needs the model file, so it is run by hand: poly_expert_parity MODEL.gguf
   add_executable(poly_expert_parity src/poly/expert_parity.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu)
   target_include_directories(poly_expert_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -690,6 +819,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_executable(poly_workers_test src/poly/workers_test.cpp src/poly/cpu_experts.cpp)
   target_link_libraries(poly_workers_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
   add_test(NAME poly_workers_test COMMAND poly_workers_test)
+  if(WIN32 AND STRATA_KVMEM_SOURCE_DIR)
+    target_compile_definitions(poly_workers_test PRIVATE STRATA_KVMEM=1)
+    add_test(NAME poly_workers_park_test COMMAND poly_workers_test)
+    set_tests_properties(poly_workers_park_test PROPERTIES ENVIRONMENT "KVMEM_POLY_SPINS=0")
+  endif()
   # the four-row dot products the CPU experts take, bit for bit against the one-row ones, without a model
   add_executable(poly_cpu_x4_test src/poly/cpu_x4_test.cpp src/poly/cpu_experts.cpp)
   target_link_libraries(poly_cpu_x4_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
@@ -766,7 +900,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     set_tests_properties(poly_moe_grouped_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # the Q8_0 KV cache kernels (store_q8 / store_q8_at) against a host reference (GPU, synthetic, no model)
-  if(STRATA_BUILD_TESTS)
+  if(STRATA_BUILD_TESTS OR STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(poly_kv_q8_test src/poly/kv_q8_test.cpp src/poly/kernels.cu)
     target_include_directories(poly_kv_q8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                        ${_strata_gpu_include_directories})
@@ -787,6 +921,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
 
     # End-to-end synthetic regression test for cross-TU ABI parity, Gemma 4 draft/no-draft (#448),
     # Inkling 2 batch/kv validation (#492/#439), and sentinel n_expert routing safety (#483/#418).
+    # KVMem: built with a GPU backend whatever STRATA_BUILD_TESTS says, so the CI jobs that configure it OFF still
+    # compile and link the cross-TU ABI / Inkling 2 / route_rows regression (it skips itself without a device).
     add_executable(poly_regression_test src/poly/poly_regression_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp
                                         src/poly/expert_card.cpp src/poly/glm5next.cpp
                                         src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
@@ -818,12 +954,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   target_sources(strata_poly_kernels PRIVATE src/poly/dmtp_poly.cu)
   target_link_libraries(strata_poly_kernels PUBLIC strata_poly_mmq)
   if(STRATA_BUILD_TESTS)
-    add_executable(poly_dmtp_test src/poly/dmtp_poly_test.cu src/poly/dmtp_poly.cu src/poly/draft_head_screen.cu
-                                  src/poly/kernels.cu src/poly/wide_mmvq.cu)
+    add_executable(poly_dmtp_test src/poly/dmtp_poly_test.cu)
     target_include_directories(poly_dmtp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                       ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                       ${_strata_gpu_include_directories})
-    target_link_libraries(poly_dmtp_test PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
+    target_link_libraries(poly_dmtp_test PRIVATE strata_poly_kernels strata_poly_mmq strata_kernels strata_spec strata_quant
                                                  ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                                  Threads::Threads)
     add_test(NAME poly_dmtp_test COMMAND poly_dmtp_test)

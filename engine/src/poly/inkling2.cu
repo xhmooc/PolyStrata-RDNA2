@@ -7,6 +7,8 @@
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "bell.cuh"
 #include "inkling2_kernels.hpp"
+#include "strata/kernels/cuda_tc.hpp"
+#include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 
@@ -19,6 +21,7 @@
 #endif
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -966,13 +969,14 @@ __global__ void ink_clips_kernel(InkClips c) {
     while (j < 3 && b >= c.rows * c.heads[j]) b -= c.rows * c.heads[j++];
     const int row = b / c.heads[j], head = b % c.heads[j];
     float* v = c.x[j] + (size_t(row) * c.heads[j] + head) * c.dim[j];
+    const long long logical = c.at ? c.at[2 * row + int(c.managed_positions)] : c.pos + row;
     if (c.rms[j]) rms_head(v, c.dim[j], c.eps, part);
     else
         clip_head(v, c.scale[j] ? c.scale[j] + size_t(head) * c.dim[j] : nullptr, c.thr[j], c.dim[j], c.alpha[j],
-                  c.floor[j], c.at ? c.at[2 * row] : c.pos + row, part);
+                  c.floor[j], logical, part);
     if (!c.cache[j]) return;   // each thread its own values, as clip_head() and rms_head() left them
-    long long cell = (c.at ? c.at[0] : c.pos) + row;
-    if (c.ring > 0) cell %= c.ring;
+    const long long physical = (c.at ? c.at[0] : c.managed_positions ? c.cache_pos : c.pos) + row;
+    const long long cell = c.ring > 0 ? (c.managed_positions ? logical : physical) % c.ring : physical;
     if (KV != kKvF16) {
         kv_store<KV>(v, c.cache[j], cell, c.heads[j], c.dim[j], head, part);
         return;
@@ -1374,7 +1378,7 @@ struct QkvArgs {
 // ink_qkv(): blocks [0, n_head) Q's heads, then K's n_kv, V's n_kv, and the relative positions' n_head; 128 threads.
 template <int KV>
 __device__ __forceinline__ void qkv_block(const InkQkv& a, float k_norm, float v_norm, float* part) {
-    const long long p = a.at ? a.at[0] : (long long) a.pos;
+    const long long p = a.at ? a.at[int(a.managed_positions)] : a.pos;
     int b = blockIdx.x;
     if (b < a.n_head) {
         clip_head(a.q + size_t(b) * a.dim, a.q_scale ? a.q_scale + size_t(b) * a.dim : nullptr, a.qk_thr, a.dim,
@@ -1399,7 +1403,8 @@ __device__ __forceinline__ void qkv_block(const InkQkv& a, float k_norm, float v
         else clip_head(head, nullptr, a.qk_thr, a.dim, 0.0f, 1.0f, p, part);
         uint16_t* dst_cache = is_v ? a.vals : a.keys;
         if (dst_cache) {
-            const long long row = a.ring > 0 ? p % a.ring : p;
+            const long long physical = a.at ? a.at[0] : a.managed_positions ? a.cache_pos : a.pos;
+            const long long row = a.ring > 0 ? p % a.ring : physical;
             if (KV != kKvF16) kv_store<KV>(head, dst_cache, row, a.n_kv, a.dim, h, part);
             else if (i < a.dim)
                 ((__half*) dst_cache)[size_t(row) * channels + size_t(h) * a.dim + i] = __float2half(head[i]);
@@ -1457,7 +1462,7 @@ __global__ void ink_qkv_win_kernel(QkvArgs g, int rows, float* ksnap, float* vsn
     int b = int(blockIdx.x);
     if (b < rows * a.n_head) {
         const int row = b / a.n_head, head = b % a.n_head;
-        const long long p = a.at ? a.at[2 * row] : (long long) a.pos + row;
+        const long long p = a.at ? a.at[2 * row + int(a.managed_positions)] : (long long) a.pos + row;
         clip_head(a.q + (size_t(row) * a.n_head + head) * a.dim,
                   a.q_scale ? a.q_scale + size_t(head) * a.dim : nullptr, a.qk_thr, a.dim, a.alpha, a.floor, p, part);
         return;
@@ -1480,12 +1485,12 @@ __global__ void ink_qkv_win_kernel(QkvArgs g, int rows, float* ksnap, float* vsn
             }
             __syncthreads();
             float* head = out + (size_t(t) * a.n_kv + h) * a.dim;
-            const long long pt = a.at ? a.at[2 * t] : (long long) a.pos + t;
+            const long long pt = a.at ? a.at[2 * t + int(a.managed_positions)] : (long long) a.pos + t;
             if (is_v) rms_head(head, a.dim, a.eps, part);
             else clip_head(head, nullptr, a.qk_thr, a.dim, 0.0f, 1.0f, pt, part);
             if (cache) {
-                long long cell = (a.at ? a.at[0] : (long long) a.pos) + t;
-                if (a.ring > 0) cell %= a.ring;
+                const long long physical = (a.at ? a.at[0] : a.managed_positions ? a.cache_pos : (long long) a.pos) + t;
+                const long long cell = a.ring > 0 ? (a.managed_positions ? pt : physical) % a.ring : physical;
                 if (KV != kKvF16) kv_store<KV>(head, cache, cell, a.n_kv, a.dim, h, part);
                 else if (i < a.dim)
                     ((__half*) cache)[size_t(cell) * channels + size_t(h) * a.dim + i] = __float2half(head[i]);
@@ -1506,7 +1511,7 @@ __global__ void ink_qkv_win_kernel(QkvArgs g, int rows, float* ksnap, float* vsn
     }
     b -= 2 * a.n_kv;
     const int row = b / a.n_head, head = b % a.n_head;
-    const long long p = a.at ? a.at[2 * row] : (long long) a.pos + row;
+    const long long p = a.at ? a.at[2 * row + int(a.managed_positions)] : (long long) a.pos + row;
     clip_head(a.r + (size_t(row) * a.n_head + head) * a.n_rel,
               a.r_scale ? a.r_scale + size_t(head) * a.n_rel : nullptr, a.rel_thr, a.n_rel, a.alpha, a.floor, p, part);
 }
@@ -1775,6 +1780,12 @@ __device__ __forceinline__ void lane_halves(const __half* head, int lane, int n,
 // The scores of a token's heads on one key head (blockIdx.x) against a block of keys (blockIdx.y).  A warp has
 // kScoreKeys keys, one at a time: its lanes read the key side by side, once for all of the group's heads, and
 // their products with the queries are summed across the warp.  The bias's products are the first n_rel lanes'.
+__device__ __forceinline__ long long logical_distance(const InkAttn& a, long long q, long long k) {
+    if (!a.page_starts) return q - k;
+    return a.page_starts[q / a.page_tokens] - a.page_starts[k / a.page_tokens] +
+           q % a.page_tokens - k % a.page_tokens;
+}
+
 // t0 is the launch's first token among the call's, nk_max the scores a head has room for.  ink_attend_rows()'s path
 // (ink_score_rows_kernel); ink_attend() takes ink_score_kernel below, the same bits a key in fewer instructions.
 template <int KV>
@@ -1815,7 +1826,7 @@ __device__ __forceinline__ void score_block(const InkAttn& a, const void* keys, 
             else if (KV == kKvQ8) lane_q8(keys, row, a.n_kv, a.dim, g, lane, lh, k[u]);
             else if (KV == kKvQ4) lane_q4(keys, row, a.n_kv, a.dim, g, lane, lh, k[u]);
             else lane_halves((const __half*) keys + (size_t(row) * a.n_kv + g) * a.dim, lane, lh, k[u]);
-            const long long dist = p - (lo + j0 + u);
+            const long long dist = logical_distance(a, p, lo + j0 + u);
             rb[u] = lane < a.n_rel && dist < a.extent ? a.rel_bias[size_t(dist) * a.n_rel + lane] : 0.0f;
             if (++row == a.ring) row = 0;
         }
@@ -1899,7 +1910,7 @@ __device__ __forceinline__ void score_int8(const InkAttn& a, const float* qs, co
         const int jw = j - mine;   // the step's first key
         if (jw >= nk) break;       // (a whole warp)
         const bool here = j < nk;
-        const long long dist = p - (lo + j);
+        const long long dist = here ? logical_distance(a, p, lo + j) : 0;
         const bool far = p - (lo + jw + kScoreKeys - 1) >= a.extent;   // (the whole warp)
         int kc[kScoreShares];
         float kd[kScoreShares], rb[kScoreShares];
@@ -1916,7 +1927,7 @@ __device__ __forceinline__ void score_int8(const InkAttn& a, const float* qs, co
                 float sh[kScoreShares];
 #pragma unroll
                 for (int k = 0; k < kScoreShares; ++k)
-                    sh[k] = rb[k] * rr[hp][k] + (float) __dp4a(qc[hp][k], kc[k], 0) * (qd[hp][k] * kd[k]);
+                    sh[k] = rb[k] * rr[hp][k] + (float) STRATA_DP4A(qc[hp][k], kc[k], 0) * (qd[hp][k] * kd[k]);
                 float v = (sh[0] + sh[2]) + (sh[1] + sh[3]);
 #pragma unroll
                 for (int o = kScoreLanes / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o, WARP);
@@ -1972,6 +1983,9 @@ __global__ void __launch_bounds__(kScoreWarps * 32) ink_score_kernel(InkAttn a, 
         const int jw = j - mine;   // the step's first key
         if (jw >= nk) break;       // (a whole warp)
         const bool here = j < nk;
+        // BasinKV's hot slab and KVMem's page table are mutually exclusive modes: a guard that let both through
+        // would compute the wrong distance here, so say so where the two meet.
+        assert(!(a.hot_slot_blk && a.page_starts));
         long long dist;
         bool far;
         if (a.hot_slot_blk) {
@@ -1980,7 +1994,7 @@ __global__ void __launch_bounds__(kScoreWarps * 32) ink_score_kernel(InkAttn a, 
             dist = blk >= 0 ? (p - ((long long) blk * 16 + (j & 15))) : (long long) a.extent;
             far = false;
         } else {
-            dist = p - (lo + j);
+            dist = here ? logical_distance(a, p, lo + j) : 0;
             far = p - (lo + jw + kScoreKeys - 1) >= a.extent;   // (the whole warp)
         }
         // this lane's four shares of key j: its values and bias weights first, so that their reads are on their way
@@ -2208,7 +2222,7 @@ __global__ void __launch_bounds__(kScoreWarps * 32) ink_score_win_kernel(InkAttn
             const int nk = (int) (p + 1);
             if (jw >= nk) continue;
             const bool here = j < nk;
-            const long long dist = p - j;
+            const long long dist = here ? logical_distance(a, p, j) : 0;
             const bool far = p - (jw + kScoreKeys - 1) >= a.extent;
             float rb[kScoreShares];
 #pragma unroll
@@ -2618,7 +2632,7 @@ __global__ void __launch_bounds__(TOKENS / 16 * G * 32, 1) ink_flash_kernel(InkA
                     const long long key = k0 + 8 * n + 2 * tig + j % 2;
                     float v = -INFINITY;
                     if (!edge || (tok[i] < a.rows && key <= own && (a.window <= 0 || key > own - a.window))) {
-                        const long long d = own - key;
+                        const long long d = logical_distance(a, own, key);
                         float add = 0.0f;
                         if (d < a.extent) {
                             const float4* col = TB ? reinterpret_cast<const float4*>(&tb[buf][d - d0][0])
@@ -4327,13 +4341,14 @@ __launch_bounds__(128) __global__ void ink_clips_hip_kernel(InkClips c) {
     const ClipJob J = clip_job(c, j);
     const int row = b / J.heads, head = b % J.heads;
     float* v = J.x + (size_t(row) * J.heads + head) * J.dim;
+    const long long logical = c.at ? c.at[2 * row + int(c.managed_positions)] : c.pos + row;
     if (J.rms) rms_head(v, J.dim, c.eps, part);
     else
         clip_head(v, J.scale ? J.scale + size_t(head) * J.dim : nullptr, J.thr, J.dim, J.alpha, J.floor_,
-                  c.at ? c.at[2 * row] : c.pos + row, part);
+                  logical, part);
     if (!J.cache) return;   // each thread its own values, as clip_head() and rms_head() left them
-    long long cell = (c.at ? c.at[0] : c.pos) + row;
-    if (c.ring > 0) cell %= c.ring;
+    const long long physical = (c.at ? c.at[0] : c.managed_positions ? c.cache_pos : c.pos) + row;
+    const long long cell = c.ring > 0 ? (c.managed_positions ? logical : physical) % c.ring : physical;
     if (KV == kKvQ8) {
         kvq8_store(v, (uint8_t*) J.cache, cell, J.heads, J.dim, head);
         return;
@@ -4384,6 +4399,8 @@ void ink_qkv(const InkQkv& a, void* stream) {
     c.pos = a.pos;
     c.at = a.at;
     c.rows = 1;
+    c.managed_positions = a.managed_positions;
+    c.cache_pos = a.cache_pos;
     c.cache[1] = a.keys;
     c.cache[2] = a.vals;
     c.ring = a.ring;
@@ -4443,6 +4460,8 @@ void ink_qkv_win(const InkQkv& a, int rows, float* ksnap, float* vsnap, size_t s
     c.pos = a.pos;
     c.at = a.at;
     c.rows = rows;
+    c.managed_positions = a.managed_positions;
+    c.cache_pos = a.cache_pos;
     c.cache[1] = a.keys;
     c.cache[2] = a.vals;
     c.ring = a.ring;
@@ -4703,6 +4722,7 @@ static void attend(const InkAttn& a, const InkAttnRows* rows, void* stream) {
 // upstream's accuracy check (3 prompts of 302 to 8,192 tokens, 64 tokens, 3 files) ink_mma75_kernel's most likely
 // token is ink_flash75_kernel's greedy answer at 98.3% of the steps and attend_batch()'s at 98.4%.
 static bool flash75(const InkAttn& a, int per, void* stream) {
+    if (!strata::kernels::cuda_current_device_has_tensor_cores()) return false;
     static const bool mma = [] {
         const char* v = std::getenv("STRATA_INK_MMA75");
         return !(v && v[0] == '0');
@@ -4778,7 +4798,7 @@ bool ink_attend_batch(const InkAttn& a, void* stream) {
         const char* v = std::getenv("STRATA_INK_FLASH");
         return v && v[0] == '0';
     }();
-    if (off || a.kv8 || a.kvq8 || a.kvq4 || a.dim != kWmDim || a.n_rel != kWmRel || a.n_kv < 1 || a.n_head != kWmPer * a.n_kv || a.at || a.q8 ||
+    if (off || a.page_starts || a.kv8 || a.kvq8 || a.kvq4 || a.dim != kWmDim || a.n_rel != kWmRel || a.n_kv < 1 || a.n_head != kWmPer * a.n_kv || a.at || a.q8 ||
         !ink_wmma_card())
         return false;
     ink_wmma_kernel<<<dim3(grid((size_t) a.rows, kWmTokens), a.n_kv), kWmWarps * WARP, 0, cs(stream)>>>(a);
@@ -4910,7 +4930,9 @@ int flash_pick(const InkAttn& a, int per) {
 
 // whether the call goes to ink_flash_kernel without LEAN (not Turing's kernel, LEAN's or ink_fast_kernel)
 bool flash_sized(const InkAttn& a, int per) {
-    return per > 0 && flash_ptx() >= 80 && !flash_lean() && !(flash_fast() && a.window <= 0 && !a.kvq8 && !a.kvq4);
+    if (per == 0 || flash_ptx() < 80) return false;
+    if (a.page_starts) return true;
+    return !flash_lean() && !(flash_fast() && a.window <= 0 && !a.kvq8 && !a.kvq4);
 }
 
 }  // namespace
@@ -4934,8 +4956,9 @@ bool ink_attend_batch_rows(const InkAttn& a, void* stream, int tokens) {
     if (per == 0) return false;
     const int ptx = flash_ptx();
     // Turing: ink_flash75_kernel reads fp16 caches only (FP8 and Q8_0 rows go to attend_batch())
-    if (ptx < 80) return ptx >= 75 && !a.kv8 && !a.kvq8 && !a.kvq4 && flash75(a, per, stream);
-    const bool lean = flash_lean();
+    if (ptx < 80) return ptx >= 75 && !a.page_starts && !a.kv8 && !a.kvq8 && !a.kvq4 && flash75(a, per, stream);
+    // The lean and fast kernels assume consecutive logical positions.
+    const bool lean = !a.page_starts && flash_lean();
     const auto launch = [&](auto kernel, int g, bool ln) {
         const int t = flash_tokens(ln);
         const size_t smem = flash_smem(g, ln, t);
@@ -4943,7 +4966,7 @@ bool ink_attend_batch_rows(const InkAttn& a, void* stream, int tokens) {
         if (e != cudaSuccess) throw std::runtime_error(std::string("ink_attend_batch: shared memory: ") + cudaGetErrorString(e));
         kernel<<<dim3(grid((size_t) a.rows, t), a.n_kv), t / 16 * g * 32, smem, cs(stream)>>>(a);
     };
-    if (flash_fast() && a.window <= 0 && !a.kvq8 && !a.kvq4) {   // ink_fast_kernel reads fp16 and FP8 caches
+    if (!a.page_starts && flash_fast() && a.window <= 0 && !a.kvq8 && !a.kvq4) {   // ink_fast_kernel reads fp16 and FP8 caches
         // HACC where the tensor cores sum fp16 products into floats at half rate: all but sm_80, sm_90 and sm_100,
         // whose whitepapers give the same dense FP16 TFLOPS with FP32 accumulation as with FP16
         static const bool hacc = [] {
@@ -5647,10 +5670,10 @@ __device__ __forceinline__ float scr_acc(const uint4 (&w)[NW], const uint32_t (&
             for (int c = 0; c < 2; ++c) {
                 const uint32_t v = ww[2 * hh + c];
                 const int4 x0 = *(const int4*) &xi[g * 8 + c * 4];
-                P = __dp4a((int) (v & 0x03030303u), x0.x, P);
-                P = __dp4a((int) ((v >> 2) & 0x03030303u), x0.y, P);
-                P = __dp4a((int) ((v >> 4) & 0x03030303u), x0.z, P);
-                P = __dp4a((int) ((v >> 6) & 0x03030303u), x0.w, P);
+                P = STRATA_DP4A((int) (v & 0x03030303u), x0.x, P);
+                P = STRATA_DP4A((int) ((v >> 2) & 0x03030303u), x0.y, P);
+                P = STRATA_DP4A((int) ((v >> 4) & 0x03030303u), x0.z, P);
+                P = STRATA_DP4A((int) ((v >> 6) & 0x03030303u), x0.w, P);
             }
             const float sg = __half2float(__ushort_as_half((unsigned short) (hh ? (s[j] >> 16) : (s[j] & 0xffff))));
             acc += sg * (xdd[g] * (float) P - 1.5f * xs[g]);
@@ -5666,7 +5689,7 @@ __device__ __forceinline__ void scr_x(const QB* x, int nb, int* xi, float* xs, f
         const int* q = (const int*) x[b].qs;
         int sum = 0;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) sum = __dp4a(0x01010101, q[i], sum);
+        for (int i = 0; i < 8; ++i) sum = STRATA_DP4A(0x01010101, q[i], sum);
         const float d8 = __low2float(x[b].ds);
         xdd[b] = d8;
         xs[b] = d8 * (float) sum;
@@ -5874,7 +5897,7 @@ __device__ __forceinline__ float scr_dot(const uint8_t* w, const QB* x, int nb, 
         const int* xq = (const int*) x[b].qs;
         const int w0 = (int) q16[2 * k] | ((int) q16[2 * k + 1] << 16);
         const int w1 = (int) q16[2 * k + 2] | ((int) q16[2 * k + 3] << 16);
-        const int sumi = __dp4a(w1, xq[k + 1], __dp4a(w0, xq[k], 0));
+        const int sumi = STRATA_DP4A(w1, xq[k + 1], STRATA_DP4A(w0, xq[k], 0));
         s += __half2float(*(const __half*) blk) * __low2float(x[b].ds) * (float) sumi;
     }
     return warp_sum(s);
@@ -5905,7 +5928,7 @@ __device__ __forceinline__ float scr_dot_q5k(const uint8_t* w, const QB* x, int 
                 const int v = ((qs[l0 + b] >> shift) & 0x0F) + ((qh[l0 + b] & ul) ? 16 : 0);
                 qv |= v << (8 * b);
             }
-            sumi = __dp4a(qv, xq[j], sumi);
+            sumi = STRATA_DP4A(qv, xq[j], sumi);
         }
         const float2 ds = __half22float2(x[g].ds);
         s += dl * ds.x * (float) sumi - ml * ds.y;
@@ -5933,7 +5956,7 @@ __device__ __forceinline__ float scr_dot_q4k(const uint8_t* w, const QB* x, int 
             int qv = 0;
 #pragma unroll
             for (int b = 0; b < 4; ++b) qv |= ((qs[l0 + b] >> shift) & 0x0F) << (8 * b);
-            sumi = __dp4a(qv, xq[j], sumi);
+            sumi = STRATA_DP4A(qv, xq[j], sumi);
         }
         const float2 ds = __half22float2(x[g].ds);
         s += dl * ds.x * (float) sumi - ml * ds.y;

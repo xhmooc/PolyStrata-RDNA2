@@ -2023,6 +2023,7 @@ class Telemetry:
                 continue
             with self.lock:
                 self.now = s
+                self.sampled_at_ms = time.time() * 1000
                 for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
                           "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
                     v = s.get(k)
@@ -2032,4 +2033,4 @@ class Telemetry:
     def snapshot(self):
         with self.lock:
             return {"now": dict(self.now), "history": {k: list(v) for k, v in self.hist.items()},
-                    "static": dict(self.static)}
+                    "static": dict(self.static), "sampled_at_ms": getattr(self, 'sampled_at_ms', None)}

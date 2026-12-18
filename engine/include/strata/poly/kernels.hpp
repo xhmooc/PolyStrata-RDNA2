@@ -500,6 +500,10 @@ void attend_seqs(const AttnSeqs& seqs, int dim, int n_head, int kv_heads, float 
 /// turn, from the turn of the first), the bits a call of its own gives the row.  CUDA only.
 void head_norm_rope_rows(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,
                          float theta_scale, int rows, float eps, void* stream, int sections, const long long* turns);
+/// As head_norm_rope_rows, also store the pre-RoPE keys at a per-sequence stride (in floats).
+void head_norm_rope_capture_rows(const float* x, int x_stride, const float* w, float* y, float* normalized,
+                                 size_t normalized_stride, int dim, int heads, int n_rot, float theta_scale,
+                                 int rows, float eps, void* stream, int sections, const long long* turns);
 /// YaRN as ggml's rope_yarn computes it, for head_norm_rope_yarn() (laguna's full layers).  Pair i's angle is the
 /// interpolated one, freq_scale times the angle head_norm_rope() gives it, mixed with that angle itself by the
 /// ramp ext_factor * (1 - clamp((i - corr_low) / max(0.001, corr_high - corr_low), 0, 1)).  mscale multiplies the
@@ -516,6 +520,16 @@ struct RopeYarn {
 void head_norm_rope_yarn(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,
                          float theta_scale, int64_t pos, int rows, float eps, void* stream, const RopeYarn& yarn,
                          const long long* at = nullptr);
+
+// KVMem captures normalized vectors before rotation. The original entry point
+// keeps its specialization without this output.
+void head_norm_rope_capture(const float* x, int x_stride, const float* w, float* y, float* normalized,
+                           int dim, int heads, int n_rot, float theta_scale, int64_t pos, int rows, float eps,
+                           void* stream, const float* freq = nullptr, const int32_t* axes = nullptr,
+                           int sections = 1, const long long* at = nullptr);
+void kvmem_key_sums(const float* normalized, float* sums, int width, int rows, int64_t first,
+                    int64_t capture_first, int groups, int block_tokens, void* stream, const long long* at = nullptr);
+void kvmem_query_sum(const float* normalized, float* sum, int width, int first, int last, void* stream);
 /// An attention cache stored as ggml Q8_0: a row is `n` int8 codes and `n / 32` fp16 scales with
 /// `n = kv_heads * dim`, row-major (`codes[row * n + blk * 32 + j]`, `scales[row * (n / 32) + blk]`).
 /// A q8 read is active wherever `codes` is not null.  The value a block holds is
@@ -594,6 +608,9 @@ struct AttnBias {
     const float* sink = nullptr;
     const float* table = nullptr;
     int n_rel = 0, extent = 0;
+    // KVMem full attention: compact page table mapping each physical page to its logical start token.
+    const int64_t* page_starts = nullptr;
+    int page_tokens = 0;
 };
 void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows,
                   float* score, size_t score_floats, float* work, float* out, int dim, int n_head, int kv_heads,

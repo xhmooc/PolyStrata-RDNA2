@@ -42,7 +42,11 @@ endif()
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line
 if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
-  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zi>)
+  if(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT STREQUAL "Embedded")
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Z7>)
+  else()
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zi>)
+  endif()
   add_link_options(/DEBUG /OPT:REF /OPT:ICF)
 endif()
 

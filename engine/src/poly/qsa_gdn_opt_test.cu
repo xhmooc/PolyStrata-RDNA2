@@ -951,6 +951,44 @@ void test_qsa_select_v2(std::mt19937& rng, cudaStream_t st) {
     std::printf("[PASS] test_qsa_select_v2 (rg bitwise + BF16/3xTF32 TC scores + partitioned/cluster/reg/wide top-k bitwise + ties + NaN)\n");
 }
 
+void test_segmented_topk(std::mt19937& rng, cudaStream_t st) {
+    constexpr int rows = 6, block = 8, top = 512, cap = (top + 1) * block;
+    q4_qsa_select_v2_override(1);
+    for (int stride : {8192, 12288, 12289, 33792}) {
+        // Mixed dense/sparse, ties, partial last block and independent RoPE positions.
+        long long* at = d_upload(std::vector<long long>{
+            127, 65536, stride * block - 1, 55, 32771, 150001, 4095, 0, 4109, 101, 5147, 60000});
+        for (int mode : {0, 1, 2}) {
+            auto scores = make_randn(rows * stride, rng);
+            for (float& v : scores) {
+                if (mode == 1) v = (float) (rng() % 5);
+                if (mode == 2 && rng() % 8 == 0) v = std::numeric_limits<float>::quiet_NaN();
+            }
+            float* sc = d_upload(scores);
+            int32_t* ids = d_alloc<int32_t>(rows * cap);
+            int32_t* count = d_alloc<int32_t>(rows);
+            ck(cudaMemsetAsync(ids, 0xff, rows * cap * sizeof(int32_t), st), "reset reference");
+            q4_qsa_topk_seg(sc, stride, ids, cap, count, top, block, at, rows, st);
+            ck(cudaStreamSynchronize(st), "reference top-k");
+            const auto ref_ids = d_download(ids, rows * cap);
+            const auto ref_count = d_download(count, rows);
+            ck(cudaMemsetAsync(ids, 0xff, rows * cap * sizeof(int32_t), st), "reset ids");
+            ck(cudaMemsetAsync(count, 0, rows * sizeof(int32_t), st), "reset counts");
+            if (!q4_qsa_topk_seg_v2(sc, stride, ids, cap, count, top, block, at, rows, st))
+                fail("segmented top-k did not launch");
+            ck(cudaStreamSynchronize(st), "segmented top-k");
+            if (ref_count != d_download(count, rows) || ref_ids != d_download(ids, rows * cap))
+                fail("segmented top-k differs from stock");
+            cudaFree(sc);
+            cudaFree(ids);
+            cudaFree(count);
+        }
+        cudaFree(at);
+    }
+    q4_qsa_select_v2_override(-1);
+    std::printf("[PASS] segmented top-k matches stock counts and indices\n");
+}
+
 }  // namespace
 
 int main() {
@@ -974,6 +1012,7 @@ int main() {
     ck(cudaStreamCreate(&st), "cudaStreamCreate");
     std::mt19937 rng(20261207u);
 
+    test_segmented_topk(rng, st);
     test_default_on_and_override();
     test_qsa_v3(rng, st);
     test_fdec_xor(rng, st);

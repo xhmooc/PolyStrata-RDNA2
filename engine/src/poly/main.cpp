@@ -11,12 +11,24 @@
 #include "engine.hpp"
 #include "runtime.hpp"
 #include "sampler.hpp"
+#include "qwen4_backend.hpp"
+#include "qwen4_batch.hpp"
+#ifdef STRATA_KVMEM
+#include "inkling2.hpp"
+#include "kvmem/keep_bands.hpp"
+#include "kvmem/launch_contract.hpp"
+#include "kvmem_history.hpp"
+#include "kvmem_layerwise.hpp"
+#include "kvmem_prompt_timing.hpp"
+#include "kvmem_sessions.hpp"
+#endif
 #include "guesses.hpp"
 #include "suffix_tree.hpp"
 #include "conv_disk_writer.hpp"
 #include "prefill_slice.hpp"
 #include "shared_prefix_writer.hpp"
 #include "wide_cap.hpp"
+#include "serve_hold.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/poly/cpu_topology.hpp"
@@ -29,6 +41,7 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cerrno>
 #include <cmath>
 #include <cctype>
 #include <condition_variable>
@@ -245,10 +258,33 @@ constexpr uint64_t kSessionFreeMib = 4096;
 constexpr uint64_t kAutoPrefixFreeMib = 2048;
 constexpr uint64_t kSessionFrame = sizeof kSessionMagic + 8 + 8;   // around the conversation's bytes: the magic,
                                                                    // what the file is bound to, the hash
+#ifdef STRATA_KVMEM
+// Periodic rolling prefill checkpoint interval (tokens) to preserve progress
+// across client timeout cancellations during long cold prefills. Zero disables.
+constexpr int64_t kDefaultPrefillCheckpointInterval = 16384;
+
+int64_t prefill_checkpoint_interval() {
+    const char* raw = std::getenv("KVMEM_POLY_PREFILL_CHECKPOINT_INTERVAL");
+    if (!raw || !*raw) return kDefaultPrefillCheckpointInterval;
+    char* end = nullptr;
+    errno = 0;
+    const long long value = std::strtoll(raw, &end, 10);
+    if (errno || end == raw || *end || value < 0) return kDefaultPrefillCheckpointInterval;
+    return int64_t(std::min<long long>(value, INT32_MAX));
+}
+#endif
 
 using strata::poly::parse_logit_bias;
 using strata::poly::Sampler;
 using strata::poly::Sampling;
+#ifdef KVMEM_Q4_HAS_TOPK
+// Bias and penalties can promote tokens outside the original top k. For the
+// unmodified distribution the original sampler keeps its tie order and RNG.
+bool q4_can_reduce(const Sampling& s) {
+    return s.temperature > 0.f && s.top_k > 0 && s.top_k <= strata::poly::Q4Candidates::kKeep &&
+           s.logit_bias.empty() && s.penalty_repeat == 1.f && s.penalty_freq == 0.f && s.penalty_present == 0.f;
+}
+#endif
 
 bool parse_ids(const char* s, std::vector<int32_t>& out) {
     out.clear();
@@ -278,11 +314,13 @@ struct Pictures {
     std::vector<float> rows;
     std::vector<strata::vision_shm::ShmView> views;
     std::vector<strata::poly::Image> at;
-
     void release_views() {
         at.clear();
         views.clear();
     }
+#ifdef STRATA_KVMEM
+    std::vector<strata::poly::KvmemCanonicalImage> identity;
+#endif
 };
 
 // Reads a request's pictures and finds their places: each takes the next run of `pad` in ids, a token a row.
@@ -396,6 +434,9 @@ std::string take_pictures(const std::string& path, int32_t pad, int n_embd, std:
         for (int j = 0; j < r.n; ++j)
             ids[i + (size_t) j] = -1 - (int32_t) ((h + (uint64_t) j * 0x9E3779B97F4A7C15ull) >> 33);
         out.at.push_back({(int64_t) i, r.n, r.nx, rows});
+#ifdef STRATA_KVMEM
+        out.identity.push_back({uint64_t(i),uint64_t(r.n),uint64_t(r.nx),h});
+#endif
         i += (size_t) r.n;
     }
     if (std::find(ids.begin() + (std::ptrdiff_t) i, ids.end(), pad) != ids.end())
@@ -624,6 +665,14 @@ struct CacheFlags {
     std::string shared_prefix_dir;   // --shared-prefix-dir: persistent disk cache for auto-captured shared prefixes
 };
 
+static bool drafting_enabled(const Engine& engine) {
+#ifdef STRATA_KVMEM
+    // The explicit DSpark block runs separately from the target's CPU experts.
+    if (engine.kvmem_enabled() && engine.memory_options().mtp && engine.guesses_at_once()) return true;
+#endif
+    return engine.drafts();
+}
+
 struct Session {
     // PrefaultPool calls admit() on its worker while the session polls the same pressure policy.
     struct RamPolicy : strata::core::HostRamPressurePolicy {
@@ -641,6 +690,16 @@ struct Session {
     strata::poly::ConvDirLock conv_dir_lock;          // destroyed LAST: holds dir lock until writer has joined
     std::shared_ptr<ConvWriter> conv_disk_writer;     // created BEFORE kept so callbacks never dangle
     Conversations<Engine> kept;   // the conversation in the engine, and the parked ones
+#ifdef STRATA_KVMEM
+    strata::poly::KvmemHistory managed_history;
+    strata::poly::KvmemSessions managed_sessions;
+    // the previous managed request: its bounded Query, the prompt length it covered and the session that ran it.
+    // The thinking-budget wrap can append to this turn's complete live prefix.
+    // Its accepted KV view remains usable with resident-only Pressure; a new
+    // request still clears Query capture and does not authorize cold recall.
+    int64_t prev_query_begin = -1, prev_query_end = -1, prev_query_tokens = 0;
+    kvmem::SessionIdentity prev_session{};
+#endif
     Sampler sampler;
     std::mt19937_64 rng{std::random_device{}()};
     const std::vector<int32_t>* follow = nullptr;   // --follow: the answer's tokens, taken in place of the picks
@@ -740,10 +799,10 @@ struct Session {
           shared_prefix_binds(f.shared_prefix_dir.empty() ? 0 : session_binds(e)),
           conv_disk_writer(f.conv_cache_dir.empty() ? nullptr : std::make_shared<ConvWriter>(2, stderr)),
           kept(e, with_floor(e, f, conv_disk_binds, shared_prefix_binds, conv_disk_writer, ram_policy)),
-          most(lookup > 0 || e.drafts() ? std::min<int>(e.max_window(), strata::spec::DraftPolicy::kMaxT) : 1),
+          most(lookup > 0 || drafting_enabled(e) ? std::min<int>(e.max_window(), strata::spec::DraftPolicy::kMaxT) : 1),
           look(lookup > 0 && most > 1),
           repeats(std::max(lookup, 3), 64, (size_t) e.max_context() + 4096), policy(most),
-          wide(e.partial_window_on() && e.drafts() ? std::min(most, e.guesses_at_once() ? most : kBlockWindow) : 0),
+          wide(e.partial_window_on() && drafting_enabled(e) ? std::min(most, e.guesses_at_once() ? most : kBlockWindow) : 0),
           conv_cache_dir(f.conv_cache_dir),
           conv_cache_disk_mib(f.conv_cache_dir.empty() ? 0
                               : (f.conv_cache_disk_mib > 0 ? f.conv_cache_disk_mib
@@ -751,6 +810,9 @@ struct Session {
           shared_prefix_dir(f.shared_prefix_dir),
           conv_disk_stopper{conv_disk_writer} {
         sync_policy_all_cached();
+#ifdef STRATA_KVMEM
+        managed_sessions.configure(e.memory_options().sessions-1,e.memory_options().cache_min_tokens);
+#endif
     }
 
     static CacheOptions with_floor(Engine& e, const CacheFlags& f, uint64_t cd_binds, uint64_t sp_binds,
@@ -971,11 +1033,25 @@ struct Session {
 
     struct Result {
         int64_t produced = 0, resume = 0, read = 0;
+        int64_t planned_cache = 0;
+        const char* cache_source = "miss";
         int64_t gave_way = -1;   // where `between` stopped the read
         int64_t guessed = 0, guessed_right = 0;
         double prompt_ms = 0, decode_ms = 0;
+#ifdef STRATA_KVMEM
+        double prefill_compute_ms = 0, kvmem_ms = 0;
+        double kvmem_restore_ms = 0, kvmem_paging_ms = 0, kvmem_checkpoint_ms = 0, kvmem_recall_ms = 0;
+#endif
         const char* finish = "length";
     };
+    struct CacheObservation {
+        int64_t planned=0, actual=0;
+        const char* source="miss";
+        int64_t query_begin=0, query_end=0;
+    } cache_observation;
+    static const char* restore_path(const char* source) {
+        return std::strcmp(source,"own")==0 ? "continuation" : std::strcmp(source,"shared")==0 ? "snapshot" : std::strcmp(source,"miss")==0 ? "miss" : "unknown";
+    }
 
     // Reads the prompt and generates.  on_token gets every token, the end-of-sequence one included.  The rows of
     // the prompt's pictures have ids below zero (take_pictures()); `pad` is the token they stand in for.
@@ -987,34 +1063,354 @@ struct Session {
                     OnProgress on_progress, const std::function<bool(int64_t)>* between = nullptr,
                     bool prefill_only = false, int64_t prefix_at = -1, int64_t min_prefill_scope = 0,
                     const std::function<void()>* on_prefill_done = nullptr,
-                    const std::function<void()>* on_flush = nullptr) {
+                    const std::function<void()>* on_flush = nullptr,
+                    int64_t query_begin = -1, int64_t query_end = -1,
+                    const std::string& cache_owner = {}, int64_t canonical_end = -1,
+                    int64_t hold_budget = 0, int32_t hold_end = -1, int64_t hold_total_max = -1,
+                    bool allow_user_anchor = true,
+                    const std::vector<std::pair<int64_t, int64_t>>& user_anchors = {}) {
         Result r;
         const int64_t n = (int64_t) ids.size();
+        if (canonical_end > n || canonical_end < -1)
+            throw std::runtime_error("canonical input boundary outside native prompt");
+#ifdef STRATA_KVMEM
+        const bool managed = engine.kvmem_enabled();
+        const bool history_reuse = managed && engine.memory_options().history_reuse;
+        const bool layerwise = managed && engine.memory().layerwise();
+        std::optional<kvmem::LayerwiseWindowPlan> layer_window;
+        int64_t layer_eval = -1;
+        struct LayerMetrics {
+            strata::poly::KvmemMemory* memory;
+            ~LayerMetrics() { if (memory) memory->layer_metrics(); }
+        } layer_metrics{layerwise ? &engine.memory() : nullptr};
+        if (layerwise) {
+            engine.memory().begin_layer_metrics();
+            if (!pictures.at.empty()) throw std::runtime_error("PolyStrata Layerwise supports text only");
+        }
+        const bool gemma_window = managed && engine.memory().descriptor().identity.state_schema == "gemma4-swa-v1";
+        const bool generation_anchor_valid = gemma_window && turn_at > 0 && turn_at < n &&
+            std::none_of(pictures.at.begin(), pictures.at.end(), [turn_at](const auto& image) { return turn_at > image.at && turn_at < image.at + image.n; });
+        int64_t media_checkpoint = -1;
+        bool generation_anchor_saved = false;
+        const bool memory_profile = managed && std::getenv("KVMEM_POLY_PROFILE");
+        std::shared_ptr<strata::poly::KvmemCheckpoint> query_checkpoint;
+        bool query_replayed = false;
+        bool full_prefix = false;
+        bool has_query = false;
+        bool follow_up = false;
+        int64_t reuse_anchor = 0;
+        int64_t history_bound = 0;
+        bool anchor_saved = false;
+        bool tool_refresh_planned = false;
+        bool tool_refresh_done = false;
+        uint64_t tool_new_input_tokens = 0;
+        std::vector<kvmem::PassiveCaptureSegment> passive_captures;
+        size_t passive_capture_idx = 0;
+        bool passive_capture_started = false;
+        if (managed) {
+            if (query_begin < 0 && query_end < 0) {
+                query_begin = engine.memory_options().query_begin;
+                query_end = engine.memory_options().query_end;
+            }
+            // Raw token prompts have no template metadata: their whole input is
+            // the declared query. The HTTP frontend supplies an exact user span.
+            if (query_begin < 0 && query_end < 0) { query_begin = 0; query_end = n; }
+            has_query = query_end > query_begin;
+            if (query_begin < 0 || query_end < query_begin || query_end > n || (!has_query && (query_begin || query_end)))
+                throw std::runtime_error("invalid KVMem query span");
+            if (has_query && !layerwise) {
+                const auto bounded = kvmem::bounded_query(uint64_t(query_begin), uint64_t(query_end - query_begin), uint64_t(n),
+                    engine.memory_options().query_max_tokens);
+                query_begin = int64_t(bounded.begin);
+                query_end = int64_t(bounded.end);
+            }
+            // A bounded text Query must not put its recurrent checkpoint in
+            // the middle of an indivisible image embedding group.
+            if (has_query) for (const auto& image : pictures.at)
+                if (query_begin > image.at && query_begin < image.at + image.n) query_begin = image.at + image.n;
+            if (has_query && query_begin >= query_end)
+                throw std::runtime_error("bounded Query has no text after its image group");
+            history_bound = has_query ? query_begin : n;
+            follow_up = history_reuse && prev_query_tokens > 0 && has_query
+                && query_begin == prev_query_begin && query_end == prev_query_end
+                && engine.memory().stamp().valid && engine.memory().stamp().session == prev_session
+                && managed_history.extends_live_prefix(ids, engine.memory().stamp(), size_t(prev_query_tokens), pictures.identity);
+            // Bound idle candidates at the live frontier too: the active exact
+            // prefix wins ties and cannot be replaced by a longer parked branch.
+            if (follow_up) history_bound = int64_t(managed_history.size());
+            if (layerwise) {
+                std::optional<kvmem::QueryRange> user;
+                if (has_query && !follow_up) user = kvmem::QueryRange{uint64_t(query_begin), uint64_t(query_end)};
+                try {
+                    layer_window = strata::poly::layerwise_prompt(engine.memory_options(), uint64_t(n), user, engine.max_rows());
+                } catch (const kvmem::MemoryError& error) {
+                    throw strata::poly::LayerwiseAdmissionError(error.what());
+                }
+                // Cap BOTH live and parked searches before selecting a prefix.
+                // A KV-only rewind cannot reconstruct GDN, PLE and the raw ring.
+                if (const auto eval = layer_window->query_evaluation()) {
+                    layer_eval = int64_t(eval->begin);
+                    history_bound = layer_eval;
+                } else if (user && user->end - user->begin >= engine.memory_options().budget) {
+                    // A streamed document has neither a projection to recapture
+                    // nor question pins. A retry can use a verified checkpoint
+                    // inside it. Leave the final row for the native logits.
+                    history_bound = n - 1;
+                }
+            }
+            try {
+                engine.memory().admit(uint64_t(n) + uint64_t(max_new));
+            } catch (const kvmem::MemoryError& error) {
+                // No history or device owner has changed during admission.
+                if (layerwise) throw strata::poly::LayerwiseAdmissionError(error.what());
+                throw;
+            }
+            // The card's cache holds capacity() tokens.  A larger request is not refused: before() keeps the selected
+            // view within the budget and the Host tier keeps the history, so name which of the two this request takes
+            // here, at its admission, rather than at the append that first has to exchange.
+            std::fprintf(stderr, "KVMEM_ADMIT device=%s request_tokens=%llu capacity=%llu payload_bytes=%llu payload_limit=%llu\n",
+                         uint64_t(n) + uint64_t(max_new) > uint64_t(engine.memory().capacity()) ? "pressure" : "resident",
+                         (unsigned long long) (uint64_t(n) + uint64_t(max_new)),
+                         (unsigned long long) engine.memory().capacity(),
+                         (unsigned long long) engine.memory().request_payload(uint64_t(n) + uint64_t(max_new)),
+                         (unsigned long long) engine.memory().payload_limit());
+            if (!history_reuse) engine.reset();
+        }
+#else
+        constexpr bool managed = false;
+        constexpr int64_t layer_eval = -1;
+#endif
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
+#ifdef STRATA_KVMEM
+        strata::poly::KvmemPromptTiming prompt_timing;
+        auto* prev_prompt_timing = strata::poly::active_kvmem_prompt_timing();
+        if (managed) strata::poly::active_kvmem_prompt_timing() = &prompt_timing;
+        struct RestorePromptTiming {
+            strata::poly::KvmemPromptTiming* prev;
+            bool active;
+            void release() noexcept {
+                if (active) {
+                    strata::poly::active_kvmem_prompt_timing() = prev;
+                    active = false;
+                }
+            }
+            ~RestorePromptTiming() { release(); }
+        } prompt_timing_guard{prev_prompt_timing, managed};
+        const auto finalize_prompt_timing = [&]() {
+            prompt_timing_guard.release();
+            if (!managed) return;
+            const double nested = engine.memory().layer_recall_ms();
+            r.prefill_compute_ms = std::min(std::max(0.0, prompt_timing.compute_ms - nested), r.prompt_ms);
+            r.kvmem_restore_ms = prompt_timing.restore_ms;
+            r.kvmem_paging_ms = prompt_timing.paging_ms;
+            r.kvmem_checkpoint_ms = prompt_timing.checkpoint_ms;
+            r.kvmem_recall_ms = prompt_timing.recall_ms + nested;
+            r.kvmem_ms = r.kvmem_restore_ms + r.kvmem_paging_ms + r.kvmem_checkpoint_ms + r.kvmem_recall_ms;
+        };
+#endif
         engine.images(pictures.at.data(), (int) pictures.at.size());
         drain_completed_prefix_saves();
-        r.resume = kept.resume(ids);
+        r.resume = managed ? 0 : kept.resume(ids);
         // a long prompt read on a cut cache goes through the slow cold path: map the whole cache again first
-        if (engine.kv_demoted() && n - r.resume > 256) engine.promote_kv();
+        if (!managed && engine.kv_demoted() && n - r.resume > 256) engine.promote_kv();
         const double resume_ms = ms_since(t0);
-        if (trace_events && r.resume > 0) {
+        if (!managed && trace_events && r.resume > 0) {
             std::printf("TTRACE {\"kind\":\"pin_restore\",\"ts_ms\":%lld,\"dur_ms\":%.2f,"
                         "\"reused\":%lld,\"prompt_tokens\":%lld}\n",
                         (long long) unix_ms_now(), resume_ms, (long long) r.resume, (long long) n);
             std::fflush(stdout);
         }
+#ifdef STRATA_KVMEM
+        if (managed) {
+            if (history_reuse) {
+                strata::poly::KvmemTimingAccumulator restore_guard(&prompt_timing.restore_ms);
+                const auto observed = std::max(managed_history.observed_prefix(ids, pictures.identity),
+                    managed_sessions.observed_prefix(ids, pictures.identity));
+                if (engine.memory_options().sessions > 1) {
+                    r.resume = managed_sessions.resume(engine, managed_history, ids, history_bound, uint64_t(n) + uint64_t(max_new), cache_owner, has_query && !follow_up, pictures.identity);
+                    r.planned_cache = managed_sessions.last_reuse.planned;
+                    r.cache_source = managed_sessions.last_reuse.source;
+                } else {
+                    const bool continuation = (managed_history.size() > 0 && ids.size() > managed_history.size() && managed_history.observed_prefix(ids, pictures.identity) == managed_history.size()) || managed_history.continues_input(ids, pictures.identity);
+                    const auto candidate = has_query || continuation
+                        ? managed_history.choose(ids, history_bound, engine.memory().stamp(), pictures.identity)
+                        : strata::poly::KvmemHistory::Resume{};
+                    r.resume = candidate.at;
+                    r.planned_cache = candidate.at;
+                    r.cache_source = candidate.at ? "own" : "miss";
+                    if (!r.resume) {
+                        managed_history.clear();
+                        engine.reset();
+                        managed_history.bind(engine.memory().stamp());
+                    } else {
+                        if (candidate.checkpoint) engine.memory().restore_prefix(*candidate.checkpoint);
+                        managed_history.truncate(r.resume);
+                    }
+                    managed_history.owner = cache_owner;
+                }
+                std::vector<kvmem::PrefixRange> groups;
+                for (const auto& image : pictures.at)
+                    groups.push_back({uint64_t(image.at), uint64_t(image.at + image.n)});
+                reuse_anchor = int64_t(kvmem::prefix_anchor(r.resume, observed,
+                    std::max(r.resume, history_bound), groups));
+                if (layerwise) {
+                    reuse_anchor = int64_t(layer_window->prefill_checkpoint().value_or(0));
+                    std::fprintf(stderr, "KVMEM_LAYER_REUSE observed=%llu bound=%lld resume=%lld anchor=%lld\n",
+                                 (unsigned long long)observed, (long long)history_bound, (long long)r.resume,
+                                 (long long)reuse_anchor);
+                }
+                const bool live_follow_up = follow_up && r.resume == history_bound
+                    && engine.memory().stamp().session == prev_session;
+                engine.memory().start_request(live_follow_up);
+            }
+            engine.memory().set_user_anchor_allowed(allow_user_anchor);
+            if (has_query) engine.memory().set_active_query(query_begin, query_end);
+            else engine.memory().clear_active_query();
+            const int workspace = engine.memory_options().mtp ? engine.max_window() : 0;
+            full_prefix = n + workspace <= engine.memory().capacity() && engine.memory().complete_prefix();
+            query_replayed = layerwise || !has_query || full_prefix;
+            if (follow_up && r.resume == history_bound && engine.memory().stamp().session == prev_session) {
+                // Continue the accepted live view, without recapturing or recalling an old Query.
+                query_replayed = true;
+                std::fprintf(stderr, "KVMEM_QUERY follow_up=1 resume=%lld query_begin=%lld query_end=%lld\n",
+                    (long long) r.resume, (long long) query_begin, (long long) query_end);
+            }
+            const auto plan_fallback_anchors = [&](int64_t tool_tail_begin, int64_t tool_tail_end) {
+                kvmem::FallbackUserAnchorPlanInput plan_in;
+                plan_in.has_query = has_query;
+                plan_in.tool_refresh_enabled = true;
+                plan_in.has_saved_user_query = engine.memory().has_saved_user_query();
+                plan_in.resume = r.resume;
+                plan_in.prompt_len = n;
+                plan_in.query_begin = has_query ? query_begin : -1;
+                plan_in.user_anchor_spans.reserve(user_anchors.size());
+                for (const auto& sp : user_anchors) {
+                    plan_in.user_anchor_spans.push_back({sp.first, sp.second});
+                }
+                plan_in.tool_tail_begin = tool_tail_begin;
+                plan_in.tool_tail_end = tool_tail_end;
+                plan_in.query_max_tokens = engine.memory_options().query_max_tokens;
+                plan_in.user_max_tokens = engine.memory().tool_refresh_config().user_max_tokens;
+                plan_in.max_anchor_spans = 1u + engine.memory().tool_refresh_config().user_max_candidates;
+                plan_in.avoid_intervals.reserve(pictures.at.size());
+                for (const auto& image : pictures.at) {
+                    plan_in.avoid_intervals.push_back({image.at, image.at + image.n});
+                }
+                auto plan = kvmem::plan_tool_turn_passive_captures(plan_in);
+                if (plan.skipped) {
+                    const int64_t first_b = user_anchors.empty() ? -1 : user_anchors.front().first;
+                    const int64_t first_e = user_anchors.empty() ? -1 : user_anchors.front().second;
+                    std::fprintf(stderr,
+                        "KVMEM_USER_ANCHOR action=skip reason=%s source=passive_fallback_user_anchor "
+                        "anchor_begin=%lld anchor_end=%lld spans=%zu resume=%lld prompt_len=%lld existing_rows=%u\n",
+                        plan.skip_reason ? plan.skip_reason : "skipped",
+                        (long long) first_b, (long long) first_e, user_anchors.size(),
+                        (long long) r.resume, (long long) n,
+                        engine.memory().saved_user_query_rows());
+                }
+                return std::move(plan.segments);
+            };
+            if (layerwise) {
+                const bool fresh = has_query && !follow_up;
+                engine.memory().plan_layerwise(std::move(*layer_window), fresh ? query_begin : -1, fresh ? query_end : -1);
+            } else if (!has_query) {
+                if (engine.memory().tool_refresh_config().enabled()) {
+                    tool_new_input_tokens = uint64_t(std::max<int64_t>(0, (n - 1) - r.resume));
+                    const bool will_be_complete_prefix = engine.memory().complete_prefix() && (n - 1) <= engine.memory().capacity();
+                    const auto decision = engine.memory().plan_tool_refresh(
+                        uint64_t(std::max<int64_t>(0, n - 1)), tool_new_input_tokens, will_be_complete_prefix);
+                    int64_t tool_tail_begin = -1;
+                    int64_t tool_tail_end = -1;
+                    if (decision.trigger) {
+                        tool_refresh_planned = true;
+                        const int64_t tail_cap = int64_t(std::min<uint32_t>(
+                            engine.memory().tool_refresh_config().tail_max_tokens,
+                            engine.memory_options().query_max_tokens));
+                        const int64_t cap_end = n - 1;
+                        int64_t cap_begin = std::max<int64_t>(r.resume, cap_end - tail_cap);
+                        for (const auto& image : pictures.at)
+                            if (cap_begin > image.at && cap_begin < image.at + image.n) cap_begin = image.at + image.n;
+                        if (cap_begin < cap_end) {
+                            tool_tail_begin = cap_begin;
+                            tool_tail_end = cap_end;
+                        }
+                    } else {
+                        if (!will_be_complete_prefix && std::strcmp(decision.reason, "gated") == 0) {
+                            engine.memory().note_tool_turn_skipped();
+                        }
+                        std::fprintf(stderr,
+                            "KVMEM_QUERY source=tool_refresh mode=%s recall=0 reason=%s frontier=%lld new_in=%llu skipped=%u\n",
+                            kvmem::tool_refresh_mode_name(engine.memory().tool_refresh_config().mode),
+                            decision.reason, (long long) std::max<int64_t>(0, n - 1),
+                            (unsigned long long) tool_new_input_tokens,
+                            engine.memory().skipped_tool_turns());
+                    }
+                    passive_captures = plan_fallback_anchors(tool_tail_begin, tool_tail_end);
+                } else {
+                    std::fprintf(stderr, "KVMEM_QUERY source=tool_or_continuation recall=0\n");
+                }
+            } else if (full_prefix) {
+                std::fprintf(stderr, "KVMEM_QUERY source=resident recall=0 query_begin=%lld query_end=%lld\n",
+                    (long long) query_begin, (long long) query_end);
+                if (engine.memory().tool_refresh_config().enabled() && !follow_up) {
+                    passive_captures = plan_fallback_anchors(-1, -1);
+                    if (!allow_user_anchor) {
+                        if (passive_captures.empty()) {
+                            const uint32_t existing_rows = engine.memory().saved_user_query_rows();
+                            std::fprintf(stderr,
+                                "KVMEM_USER_ANCHOR action=%s reason=synthetic_user_message source=resident query_begin=%lld query_end=%lld kept_rows=%u saved_rows=%u\n",
+                                existing_rows > 0 ? "keep" : "skip",
+                                (long long) query_begin, (long long) query_end, existing_rows, existing_rows);
+                        }
+                    } else {
+                        const int64_t cap_end = std::min<int64_t>(query_end, n - 1);
+                        int64_t cap_begin = std::max<int64_t>(r.resume, query_begin);
+                        const int64_t max_rows = int64_t(engine.memory_options().query_max_tokens);
+                        if (cap_end - cap_begin > max_rows) cap_begin = cap_end - max_rows;
+                        for (const auto& image : pictures.at)
+                            if (cap_begin > image.at && cap_begin < image.at + image.n) cap_begin = image.at + image.n;
+                        if (cap_begin < cap_end) {
+                            passive_captures.push_back({cap_begin, cap_end, strata::poly::KvmemMemory::PassiveCaptureKind::UserTask});
+                        } else if (passive_captures.empty()) {
+                            const uint32_t existing_rows = engine.memory().saved_user_query_rows();
+                            std::fprintf(stderr,
+                                "KVMEM_USER_ANCHOR action=%s reason=empty_passive_span source=resident query_begin=%lld query_end=%lld cap_begin=%lld cap_end=%lld existing_rows=%u\n",
+                                existing_rows > 0 ? "keep" : "skip",
+                                (long long) query_begin, (long long) query_end,
+                                (long long) cap_begin, (long long) cap_end, existing_rows);
+                        }
+                    }
+                }
+            } else if (engine.memory().tool_refresh_config().enabled() && !follow_up) {
+                passive_captures = plan_fallback_anchors(-1, -1);
+            }
+            if (gemma_window && !managed_sessions.make_state_room(engine.memory(), managed_history, uint64_t(n) + uint64_t(max_new)))
+                throw kvmem::MemoryError(kvmem::MemoryErrorCode::BudgetExceeded,
+                    "KVMem request has no room for required state after reclaiming optional histories");
+        }
+#endif
+        if (!managed) kept.turn_at(turn_at);
         if (const size_t freed = engine.trim_kv(n)) {
             const int had = engine.cached_experts();
             engine.mind_vram();
             sync_policy_all_cached();
-            std::fprintf(stderr, "strata-poly: the attention caches gave back %.2f GiB that this request and the one "
-                                 "before do not reach; the expert cache %d -> %d experts\n",
+            std::fprintf(stderr, "strata-poly: the attention caches gave back %.2f GiB beyond the retained "
+                                 "request/view capacity; the expert cache %d -> %d experts\n",
                          double(freed) / double(1ull << 30), had, engine.cached_experts());
         }
-        kept.turn_at(turn_at);
-        if (flags.o.auto_prefix_mib > 0 && prefix_at > 0 && prefix_at < n) kept.prefix_at(prefix_at);
+        if (!managed && flags.o.auto_prefix_mib > 0 && prefix_at > 0 && prefix_at < n) kept.prefix_at(prefix_at);
         asked += n;
         reused += r.resume;
+#ifdef STRATA_KVMEM
+        if (history_reuse) {
+            managed_history.input_frontier = uint64_t(n);
+            managed_history.media_input(strata::poly::capture_media_input(pictures.identity,
+                [&](uint64_t bytes) { return engine.memory().reserve_metadata(bytes); }));
+            managed_history.canonical_input(strata::poly::capture_canonical_input(ids, canonical_end, pictures.identity,
+                [&](uint64_t bytes) { return engine.memory().reserve_metadata(bytes); }));
+        }
+        cache_observation = {r.planned_cache, r.resume, r.cache_source, query_begin, query_end};
+#endif
         on_progress(r.resume, n, 0.0, true);
         if (s.seed != 0) rng.seed(s.seed);
 
@@ -1030,13 +1426,172 @@ struct Session {
         for (const auto& c : co_read) prefill_total += c.n;
         const int prefill_scope_n = (int) std::min<int64_t>(prefill_total, INT_MAX);
         Engine::PrefillScope prefill_scope(engine, prefill_scope_n);
-        if (!pictures_any && co_read.empty()) engine.set_prompt_end_hint(n);
-        for (int64_t i = r.resume; i < n;) {
+        bool allow_end_hint = !managed;
+#ifdef STRATA_KVMEM
+        if (managed) allow_end_hint = full_prefix || engine.memory().layerwise();
+#endif
+        if (allow_end_hint && !pictures_any && co_read.empty()) engine.set_prompt_end_hint(n);
+#ifdef STRATA_KVMEM
+        // Resident prompts skip replay. Keep a rewind point for edits and retries
+        // when rebuilding the prefix would cost at least one prefill batch.
+        const auto want_resident_input = [&] {
+            if (!history_reuse || !full_prefix || !has_query ||
+                query_begin - r.resume < engine.max_rows()) return false;
+            if (kvmem::admit_content_history(uint64_t(query_begin), engine.memory_options().cache_min_tokens))
+                return true;
+            // A shorter fallback can help a live edit, but cannot be parked on its
+            // own. Leave room for an eligible endpoint if the turn crosses the gate.
+            const auto& memory = engine.memory();
+            const auto required = memory.request_payload(uint64_t(n) + uint64_t(max_new));
+            const auto used = memory.payload_bytes();
+            const auto other = used - std::min(used, memory.active_host_bytes());
+            const auto limit = memory.payload_limit();
+            return required <= limit && other <= limit - required &&
+                   memory.checkpoint_charge() <= limit - required - other;
+        };
+        const bool resident_input = want_resident_input();
+        const int64_t periodic_interval = history_reuse ? prefill_checkpoint_interval() : 0;
+        const auto latest_cp_frontier = [&]() -> int64_t {
+            const auto cp = managed_history.latest();
+            return cp ? int64_t(cp->identity.stamp.frontier) : 0;
+        };
+        int64_t next_periodic_cp = periodic_interval > 0 ? latest_cp_frontier() + periodic_interval : INT64_MAX;
+#endif
+        for (int64_t i = r.resume; i < n
+#ifdef STRATA_KVMEM
+             || (managed && !full_prefix && !query_replayed && i == query_end)
+#endif
+             ;) {
             if (stop.load()) {
                 r.finish = "cancel";
                 break;
             }
-            const bool last = i == n - 1;
+#ifdef STRATA_KVMEM
+            if (history_reuse && generation_anchor_valid && !generation_anchor_saved && i==turn_at) {
+                strata::poly::KvmemTimingAccumulator cp_guard(&prompt_timing.checkpoint_ms);
+                if (auto cp = managed_sessions.checkpoint(engine.memory(), managed_history, uint64_t(n)+uint64_t(max_new), false, kvmem::CheckpointPurpose::ReuseAnchor)) {
+                    managed_history.remember(std::move(cp), kvmem::CheckpointPurpose::ReuseAnchor);
+                    if (periodic_interval > 0) next_periodic_cp = std::max(next_periodic_cp, i + periodic_interval);
+                    std::fprintf(stderr,"KVMEM_GEMMA_ANCHOR frontier=%lld purpose=assistant_turn\n",(long long)i);
+                }
+                generation_anchor_saved=true;
+            }
+            if (history_reuse && gemma_window && i != media_checkpoint &&
+                std::any_of(pictures.at.begin(),pictures.at.end(),[i](const auto& image){return i==image.at+image.n;})) {
+                // Gemma's reconstructed assistant may differ from its generation
+                // opener. Keep a proved prefix after the indivisible image,
+                // before those template tokens, together with the local ring.
+                strata::poly::KvmemTimingAccumulator cp_guard(&prompt_timing.checkpoint_ms);
+                if (auto cp = managed_sessions.checkpoint(engine.memory(), managed_history, uint64_t(n)+uint64_t(max_new), false, kvmem::CheckpointPurpose::MediaBoundary)) {
+                    managed_history.remember(std::move(cp), kvmem::CheckpointPurpose::MediaBoundary);
+                    if (periodic_interval > 0) next_periodic_cp = std::max(next_periodic_cp, i + periodic_interval);
+                }
+                media_checkpoint=i;
+            }
+            if (managed && passive_capture_idx < passive_captures.size()) {
+                if (passive_capture_started && i >= passive_captures[passive_capture_idx].end) {
+                    ++passive_capture_idx;
+                    passive_capture_started = false;
+                }
+            }
+            if (managed && !full_prefix && !query_replayed && i == query_end) {
+                const auto memory_timing = Clock::now();
+                const bool replay = engine.memory().freeze_and_rewind(*query_checkpoint,uint64_t(n));
+                // Rewind is complete; release the execution lease and demote the
+                // catalog's QueryReplay pin so later Endpoints/anchors can keep
+                // advancing and reclaim RAM if needed.
+                query_checkpoint.reset();
+                if (history_reuse) managed_history.clear_purpose(kvmem::CheckpointPurpose::QueryReplay);
+                const double rewind_ms = ms_since(memory_timing);
+                prompt_timing.recall_ms += rewind_ms;
+                if (memory_profile) std::fprintf(stderr, "KVMEM_PROFILE rewind_ms=%.3f\n", rewind_ms);
+                query_replayed = true;
+                if (replay) {
+                    i = query_begin;
+                    if (history_reuse) managed_history.truncate(i);
+                    if (periodic_interval > 0) next_periodic_cp = i + periodic_interval;
+                }
+                continue;
+            }
+            if (resident_input && i == query_begin && i > latest_cp_frontier() &&
+                !engine.memory().capture_query() && !engine.memory().replaying()) {
+                strata::poly::KvmemTimingAccumulator cp_guard(&prompt_timing.checkpoint_ms);
+                constexpr auto purpose = kvmem::CheckpointPurpose::InputFallback;
+                if (auto cp = managed_sessions.checkpoint(engine.memory(), managed_history,
+                        uint64_t(n) + uint64_t(max_new), false, purpose)) {
+                    managed_history.remember(std::move(cp), purpose);
+                    if (periodic_interval > 0) next_periodic_cp = i + periodic_interval;
+                }
+            }
+            if (managed && (!full_prefix || history_reuse) && !query_replayed && i == query_begin && !query_checkpoint) {
+                if (!full_prefix) engine.memory().begin_query(query_begin, query_end);
+                const auto memory_timing = Clock::now();
+                query_checkpoint = managed_sessions.checkpoint(engine.memory(), managed_history, uint64_t(n)+uint64_t(max_new), true);
+                if (history_reuse) managed_history.remember(query_checkpoint, kvmem::CheckpointPurpose::QueryReplay);
+                if (periodic_interval > 0) next_periodic_cp = std::max(next_periodic_cp, i + periodic_interval);
+                const double cp_ms = ms_since(memory_timing);
+                prompt_timing.checkpoint_ms += cp_ms;
+                if (memory_profile) std::fprintf(stderr, "KVMEM_PROFILE checkpoint_ms=%.3f\n", cp_ms);
+            }
+            if (history_reuse && (layerwise || !query_replayed) && reuse_anchor > 0 && i == reuse_anchor && !anchor_saved) {
+                strata::poly::KvmemTimingAccumulator cp_guard(&prompt_timing.checkpoint_ms);
+                try {
+                    const auto existing = managed_history.latest();
+                    std::shared_ptr<const strata::poly::KvmemCheckpoint> cp;
+                    if (i == query_begin && query_checkpoint) cp = query_checkpoint;
+                    else if (existing && existing->identity.stamp.valid &&
+                             existing->identity.stamp.session == engine.memory().stamp().session &&
+                             existing->identity.stamp.frontier == uint64_t(i)) cp = existing;
+                    else cp = managed_sessions.checkpoint(engine.memory(), managed_history, uint64_t(n)+uint64_t(max_new), false, kvmem::CheckpointPurpose::ReuseAnchor);
+                    if (cp) {
+                        managed_history.remember(std::move(cp), kvmem::CheckpointPurpose::ReuseAnchor);
+                        if (periodic_interval > 0) next_periodic_cp = std::max(next_periodic_cp, i + periodic_interval);
+                    }
+                } catch (const std::exception& error) {
+                    std::fprintf(stderr, "KVMEM_REUSE_ANCHOR capture skipped: %s\n", error.what());
+                }
+                anchor_saved = true;
+            }
+            if (managed && passive_capture_idx < passive_captures.size() &&
+                !passive_capture_started && i == passive_captures[passive_capture_idx].begin &&
+                !engine.memory().capture_query() && !engine.memory().replaying()) {
+                const auto& seg = passive_captures[passive_capture_idx];
+                engine.memory().begin_passive_query_capture(seg.begin, seg.end, seg.role);
+                passive_capture_started = true;
+            }
+            if (managed && tool_refresh_planned && !tool_refresh_done && i == n - 1) {
+                const auto refresh_timing = Clock::now();
+                engine.memory().refresh_for_tool_turn(tool_new_input_tokens);
+                const double refresh_ms = ms_since(refresh_timing);
+                prompt_timing.recall_ms += refresh_ms;
+                if (memory_profile)
+                    std::fprintf(stderr, "KVMEM_PROFILE phase=tool_refresh first=%lld rows=0 ms=%.3f\n",
+                        (long long) i, refresh_ms);
+                tool_refresh_done = true;
+            }
+            if (managed && !layerwise && i == n - 1) engine.memory().log_resident_intervals();
+            if (history_reuse && i == n - 1 && i != query_begin) {
+                strata::poly::KvmemTimingAccumulator cp_guard(&prompt_timing.checkpoint_ms);
+                if (auto cp = managed_sessions.checkpoint(engine.memory(), managed_history, uint64_t(n)+uint64_t(max_new), false))
+                    managed_history.remember(std::move(cp));
+            }
+            if (history_reuse && periodic_interval > 0 && i > 0 && i < n - 1 &&
+                i >= next_periodic_cp && i > latest_cp_frontier() &&
+                !engine.memory().capture_query() && !engine.memory().replaying() &&
+                std::none_of(pictures.at.begin(), pictures.at.end(),
+                             [i](const auto& image) { return i > image.at && i < image.at + image.n; })) {
+                strata::poly::KvmemTimingAccumulator cp_guard(&prompt_timing.checkpoint_ms);
+                if (auto cp = managed_sessions.checkpoint(engine.memory(), managed_history,
+                        uint64_t(n) + uint64_t(max_new), false, kvmem::CheckpointPurpose::PrefillProgress)) {
+                    managed_history.remember(std::move(cp), kvmem::CheckpointPurpose::PrefillProgress);
+                    if (memory_profile || std::getenv("KVMEM_POLY_SESSION_METRICS"))
+                        std::fprintf(stderr, "KVMEM_PREFILL_CHECKPOINT frontier=%lld total=%lld active_host_bytes=%llu\n",
+                            (long long) i, (long long) n, (unsigned long long) engine.memory().active_host_bytes());
+                }
+                next_periodic_cp = i + periodic_interval;
+            }
+#endif
+            const bool last = i == n - 1 || i == layer_eval;
             const int64_t most =
                 between ? (piece_max_tokens > 0 ? piece_max_tokens : (int64_t) piece_calls * engine.max_rows())
                         : INT64_MAX;
@@ -1051,12 +1606,36 @@ struct Session {
             }
             const int64_t text_run = in_picture ? 0 : std::min<int64_t>(picture_at, n - 1) - i;
             const bool text = !pictures_any || text_run >= engine.max_rows();
-            const int64_t room = std::min<int64_t>({text ? text_run : n - 1 - i,
-                                                    text ? engine.max_read() : engine.max_rows(), most});
-            const int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
-            kept.before(i, last);
+            int64_t room = std::min<int64_t>({text ? text_run : n - 1 - i,
+                                              text ? engine.max_read() : engine.max_rows(), most});
+#ifdef STRATA_KVMEM
+            if (managed) room = std::min<int64_t>(room, engine.memory().append_room());
+#endif
+            int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
+#ifdef STRATA_KVMEM
+            if (resident_input && i < query_begin) m = std::min(m, query_begin - i);
+            if (history_reuse && generation_anchor_valid && turn_at>i)
+                m=std::min(m,turn_at-i);
+            if (managed && (!full_prefix || history_reuse) && !query_replayed) {
+                if (history_reuse && i < reuse_anchor) m = std::min(m, reuse_anchor - i);
+                if (i < query_begin) m = std::min(m, query_begin - i);
+                else if (i < query_end) m = std::min(m, query_end - i);
+            }
+            if (managed && passive_capture_idx < passive_captures.size()) {
+                const auto& seg = passive_captures[passive_capture_idx];
+                if (!passive_capture_started && i < seg.begin) m = std::min(m, seg.begin - i);
+                else if (passive_capture_started && i < seg.end) m = std::min(m, seg.end - i);
+            }
+            // At the aligned boundary eval() projects every row together and
+            // returns the last row's logits. No isolated last token or probe.
+            if (layerwise) m = engine.memory().layerwise_rows(int(m));
+#endif
+            if (!managed) kept.before(i, last);
+#ifdef STRATA_KVMEM
+            const auto memory_timing = Clock::now();
+#endif
             if (text && !last) {
-                kept.inside(i, m, due);
+                if (!managed) kept.inside(i, m, due);
                 marks.clear();
                 for (const auto& d : due) marks.push_back({(int) d.first, d.second});
                 // A long prompt is one read.  Between its layers the read says how far it is, and a request that
@@ -1074,7 +1653,7 @@ struct Session {
                 if (!engine.read(ids.data() + i, (int) m, marks.data(), (int) marks.size(), &turn,
                                  with_co ? co_read.data() : nullptr, (int) co_read.size())) {
                     co_read.clear();
-                    kept.rewind();
+                    if (!managed) kept.rewind();
                     r.finish = "cancel";
                     break;
                 }
@@ -1090,7 +1669,14 @@ struct Session {
                 if (last) engine.end_read();   // the last token, as the answer's, with the whole expert cache
                 engine.eval(ids.data() + i, (int) m, last && !prefill_only);
             }
-            kept.read(ids.data() + i, m);
+            if (!managed) kept.read(ids.data() + i, m);
+#ifdef STRATA_KVMEM
+            if (history_reuse) managed_history.append(ids.data() + i, size_t(m));
+            if (memory_profile) std::fprintf(stderr, "KVMEM_PROFILE phase=%s first=%lld rows=%lld ms=%.3f\n",
+                layerwise ? (i == layer_eval ? "current_layer_q" : "append") :
+                full_prefix ? "resident" : i < query_begin ? "prefix" : i < query_end ? (query_replayed ? "replay" : "probe") : "suffix",
+                (long long) i, (long long) m, ms_since(memory_timing));
+#endif
             i += m;
             r.read += m;
             if (ms_since(shown) >= 500.0 || last) {
@@ -1105,12 +1691,105 @@ struct Session {
             }
         }
         engine.end_read();
-        kept.prompt_was(n);
+        if (!managed) kept.prompt_was(n);
         r.prompt_ms = ms_since(t0);
-        if (std::strcmp(r.finish, "cancel") == 0) return r;
+        if (std::strcmp(r.finish, "cancel") == 0) {
+#ifdef STRATA_KVMEM
+            if (managed) {
+                query_checkpoint.reset();
+                if (history_reuse) managed_history.clear_purpose(kvmem::CheckpointPurpose::QueryReplay);
+                if (r.gave_way < 0) {
+                    prev_query_tokens = 0;
+                    if (!history_reuse) {
+                        engine.reset();
+                    } else {
+                        const auto stamp = engine.memory().stamp();
+                        bool live_clean = stamp.valid && !engine.memory().replaying() &&
+                            stamp.frontier == managed_history.size();
+                        if (live_clean) {
+                            try { engine.memory().drain_capture(); }
+                            catch (const std::exception& error) {
+                                std::fprintf(stderr, "KVMEM_CANCEL capture failed: %s\n", error.what());
+                                live_clean = false;
+                            }
+                        }
+                        if (live_clean && managed_history.size() > 0) {
+                            // Cancelled cleanly between chunks: live GPU/Host state at
+                            // stamp.frontier is intact; clear transient Query state only.
+                            engine.memory().start_request(true);
+                            std::fprintf(stderr,
+                                "KVMEM_CANCEL_PRESERVE frontier=%llu active_host_bytes=%llu\n",
+                                (unsigned long long) stamp.frontier,
+                                (unsigned long long) engine.memory().active_host_bytes());
+                        } else if (live_clean && managed_history.size() == 0) {
+                            if (engine.memory().active_host_bytes() > 0) {
+                                engine.reset();
+                                managed_history.bind(engine.memory().stamp());
+                            }
+                        } else {
+                            // Mid-chunk cancel invalidated device state/KV (or cancelled mid-replay):
+                            // recover back to the latest accepted checkpoint in this session.
+                            const auto cp = managed_history.latest();
+                            bool recovered = false;
+                            if (cp && cp->identity.stamp.valid &&
+                                cp->identity.stamp.session == stamp.session &&
+                                cp->identity.stamp.frontier > 0 &&
+                                cp->identity.stamp.frontier <= stamp.frontier) {
+                                try {
+                                    engine.memory().recover_checkpoint(*cp);
+                                    managed_history.truncate(int64_t(cp->identity.stamp.frontier));
+                                    recovered = true;
+                                    std::fprintf(stderr,
+                                        "KVMEM_CANCEL_RECOVER frontier=%llu prev_frontier=%llu active_host_bytes=%llu\n",
+                                        (unsigned long long) cp->identity.stamp.frontier,
+                                        (unsigned long long) stamp.frontier,
+                                        (unsigned long long) engine.memory().active_host_bytes());
+                                } catch (const std::exception& error) {
+                                    std::fprintf(stderr,
+                                        "KVMEM_CANCEL_RECOVER failed frontier=%llu: %s; resetting session\n",
+                                        (unsigned long long) cp->identity.stamp.frontier, error.what());
+                                }
+                            }
+                            if (!recovered) {
+                                const auto leaked = engine.memory().active_host_bytes();
+                                managed_history.clear();
+                                engine.reset();
+                                managed_history.bind(engine.memory().stamp());
+                                std::fprintf(stderr,
+                                    "KVMEM_CANCEL_RESET prev_frontier=%llu freed_host_bytes=%llu\n",
+                                    (unsigned long long) stamp.frontier,
+                                    (unsigned long long) leaked);
+                            }
+                        }
+                    }
+                }
+            }
+            finalize_prompt_timing();
+#endif
+            return r;
+        }
+#ifdef STRATA_KVMEM
+        if (managed) {
+            {
+                strata::poly::KvmemTimingAccumulator recall_guard(&prompt_timing.recall_ms);
+                engine.memory().finish_query();
+            }
+            // Publish continuation eligibility only after the prompt and Query
+            // completed successfully. Cancelled/failed prefixes are not a turn.
+            prev_query_tokens = has_query ? n : 0;
+            prev_query_begin = query_begin;
+            prev_query_end = query_end;
+            prev_session = engine.memory().stamp().session;
+            // Retrieval/compaction is part of first-token latency too. Native
+            // mode keeps its original timer; do not hide this managed work in
+            // the gap between prompt and decode accounting.
+            r.prompt_ms = ms_since(t0);
+        }
+        finalize_prompt_timing();
+#endif
         // the prefix snapshot reads the attention rows: take it while the cache is still whole in VRAM (--kv-block-stage-above)
         if (on_prefill_done && *on_prefill_done) (*on_prefill_done)();
-        engine.demote_kv();   // --kv-block-stage-above: the prompt is read, decoding runs on the ring and the block cache
+        if (!managed) engine.demote_kv();   // --kv-block-stage-above: the prompt is read, decoding runs on the ring and the block cache
         if (prefill_only) {
             r.finish = "stop";
             return r;
@@ -1139,7 +1818,12 @@ struct Session {
             dec_win_st = cur;
             dec_win_tok0 = r.produced;
         };
-        std::vector<int32_t> history = kept.seq();
+#ifdef STRATA_KVMEM
+        const uint64_t decode_transfers = managed ? engine.memory().transfers() : 0;
+        const uint64_t decode_restored = managed ? engine.memory().restored_bytes() : 0;
+        const auto decode_io = managed ? engine.memory().io_stats() : kvmem::SpillIoStats{};
+#endif
+        std::vector<int32_t> history = managed ? ids : kept.seq();
         std::replace_if(history.begin(), history.end(), [](int32_t t) { return t < 0; }, pad);
         static const bool omni_tree_on = [] {
             const char* v = std::getenv("STRATA_POLY_OMNI_TREE");
@@ -1170,6 +1854,7 @@ struct Session {
         const auto flush_tokens = [&]() {
             if (on_flush && *on_flush) (*on_flush)();
         };
+        strata::poly::SoloHold hold = strata::poly::SoloHold::make(hold_budget, hold_end, max_new, hold_total_max);
         // Shows a token.  False when the answer ends with it.  The tokens a verify step accepts pass flush=false
         // and are flushed once right after that step's last one, before anything else can end the answer.
         const auto show = [&](int32_t t, bool flush = true) {
@@ -1183,16 +1868,18 @@ struct Session {
                 repeats_synced.push_back(t);
             }
             if (omni_tree_on && most > 1) sam.push(t);
-            if (is_eos(t)) r.finish = "stop";
-            else if (stop.load()) r.finish = "cancel";
-            else return r.produced < max_new;
-            return false;
+            if (const char* fin = hold.on_emit(t, r.produced, is_eos(t), stop.load())) {
+                r.finish = fin;
+                return false;
+            }
+            return true;
         };
         // a greedy pick that nothing else reads the logits for: a token at a time the card picks it.  Not with a
         // draft block that guesses a token at a time: Qwen3.6 with its MTP block wrote 0.4% slower after a short
         // prompt (RTX 5090, UD-Q3_K_M).
+        const bool drafting = drafting_enabled(engine);
         const bool card_picks =
-            Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
+            Sampler::greedy(s) && !follow && !reads_logits && (!drafting || engine.guesses_at_once());
         wide.start();
         if (max_new > 0) {
             const int burst_max = engine.max_burst_window();
@@ -1263,15 +1950,41 @@ struct Session {
             bool prefetched_draft = false;
             int32_t prefetched_anchor = -1;
             int64_t prefetched_pos = -1;
+#ifdef STRATA_KVMEM
+            // Model parity diagnostics for a real request (also available
+            // without managed KV). Do not alter the sampler or its logits.
+            if (std::getenv("KVMEM_POLY_LOGITS_TRACE")) {
+                const auto* logits = engine.logits();
+                uint64_t hash = 14695981039346656037ull;
+                double norm = 0;
+                std::vector<int32_t> order(engine.n_vocab());
+                for (int v = 0; v < engine.n_vocab(); ++v) {
+                    uint32_t bits;
+                    std::memcpy(&bits, logits+v, sizeof(bits));
+                    hash=(hash^bits)*1099511628211ull;
+                    norm+=double(logits[v])*logits[v];
+                    order[v]=v;
+                }
+                const int count=std::min(16,engine.n_vocab());
+                std::partial_sort(order.begin(),order.begin()+count,order.end(),[&](int a,int b) {
+                    return logits[a]>logits[b];
+                });
+                std::fprintf(stderr,"KVMEM_LOGITS prompt=%lld vocab=%d hash=%llx l2=%.12g top=",
+                             (long long)n,engine.n_vocab(),(unsigned long long)hash,std::sqrt(norm));
+                for (int j=0;j<count;++j) std::fprintf(stderr,"%s%d:%.9g",j?",":"",order[j],logits[order[j]]);
+                std::fputc('\n',stderr);
+            }
+#endif
             int32_t t = pick(engine.logits());   // picked, and not shown yet
             while (show(t)) {
                 maybe_shrink_host_ram(false);
                 // t goes into the model now, and with it guesses at what follows when there are any that pay
                 const Clock::time_point round = Clock::now();
                 const int64_t draft_pos = engine.pos();
+                const int round_most = hold.window_limit(most, r.produced);
                 // Opt-in STRATA_POLY_LOOKUP_AIMD=1: adaptive burst lookup verification up to min(64, max_burst_window())
                 // on 100% exact lookup streaks; byte-identical default path when lookup_aimd == false.
-                if (lookup_aimd && look && aimd_win > most && engine.can_burst_window()) {
+                if (!managed && round_most == most && lookup_aimd && look && aimd_win > most && engine.can_burst_window()) {
                     const int64_t ctx_room = engine.max_context() - draft_pos;
                     const int64_t tok_room = std::max<int64_t>(most, (max_new - r.produced) + 1);
                     const int burst_want = (int) std::min<int64_t>({(int64_t) aimd_win, ctx_room, tok_room});
@@ -1337,15 +2050,15 @@ struct Session {
                         }
                     }
                 }
-                const bool room = draft_pos + most <= engine.max_context();
-                int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
+                const bool room = round_most > 1 && draft_pos + most <= engine.max_context();
+                int offered = look && room ? repeats.propose(round_most - 1, w + 1) : 0;
                 int match = repeats.last_match();
                 int sam_k = 0;
                 int sam_match = 0;
                 int sam2_k = 0;
                 int sam2_match = 0;
-                if (omni_tree_on && most > 1 && room) {
-                    const int max_sam = std::max(most - 1, aimd_cap - 1);
+                if (omni_tree_on && round_most > 1 && room) {
+                    const int max_sam = std::max(round_most - 1, aimd_cap - 1);
                     sam_k = sam.propose_two(max_sam, sam_buf.data(), sam_match, 6, sam2_buf, sam2_k, sam2_match);
                     // Tier 1 (Adaptive Tile-Aligned SAM Copy Ramp):
                     // Jump straight to captured M=15 on a strong exact suffix match (sam_match >= 8 && sam_k >= 10),
@@ -1353,7 +2066,8 @@ struct Session {
                     const int min_burst_streak = engine.can_fuse_draft() ? 2 : 1;
                     const bool instant_sam15 = (sam_match >= 8 && sam_k >= 10 && aimd_cap >= 15);
                     const int eff_burst_win = instant_sam15 ? std::max(aimd_win, std::min(15, aimd_cap)) : aimd_win;
-                    if ((instant_sam15 || (sam_match >= 6 && sam_streak >= min_burst_streak && aimd_win > most)) &&
+                    if (!managed && round_most == most &&
+                        (instant_sam15 || (sam_match >= 6 && sam_streak >= min_burst_streak && aimd_win > most)) &&
                         eff_burst_win > most && engine.can_burst_window()) {
                         const int64_t ctx_room = engine.max_context() - draft_pos;
                         const int64_t tok_room = std::max<int64_t>(most, (max_new - r.produced) + 1);
@@ -1426,22 +2140,22 @@ struct Session {
                             continue;
                         }
                     }
-                    const int sam_min_override = engine.drafts() ? 8 : 6;
+                    const int sam_min_override = drafting ? 8 : 6;
                     if (sam_k > 0 && (look > 0 || sam_match >= sam_min_override) &&
                         (sam_match > match || (sam_match == match && sam_k > offered))) {
-                        const int take_k = std::min(sam_k, most - 1);
+                        const int take_k = std::min(sam_k, round_most - 1);
                         std::copy(sam_buf.data(), sam_buf.data() + take_k, w + 1);
                         offered = take_k;
                         match = sam_match;
                     }
                 }
-                const int repeat_widest = match >= kCopyMatch ? most : std::min(most, kBlockWindow);
-                const int widest = match >= kCopyMatch ? most : std::min(most, block_window);   // this round's window
+                const int repeat_widest = match >= kCopyMatch ? round_most : std::min(round_most, kBlockWindow);
+                const int widest = match >= kCopyMatch ? round_most : std::min(round_most, block_window);   // this round's window
                 const int k = std::min(offered, repeat_widest - 1);
                 // A repeat that fills the window, from a match of a length that has been right nine times in ten,
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
-                const bool blocks = engine.drafts() && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
+                const bool blocks = drafting && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
                 const bool ask = guesses.begin(blocks, policy, engine.guesses_at_once());
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n, bool fused = false) {
@@ -1458,7 +2172,7 @@ struct Session {
                 const int64_t cold0 = wide.active() ? engine.stats().cpu_experts : 0;   // --partial-window only
                 int drafts_called = 0;
                 if (ask) {
-                    const int max_d = std::min(wide.active() ? std::min(most, wide.cap()) : most, block_window) - 1;
+                    const int max_d = std::min(wide.active() ? std::min(round_most, wide.cap()) : round_most, block_window) - 1;
                     int n_d = 0;
                     if (engine.guesses_at_once()) {
                         auto& dctx = strata::poly::dflash2_draw_context();
@@ -1652,17 +2366,17 @@ struct Session {
                     // When MEGA_GRAPH / full graphs are active, tree_verify runs uncaptured and disables MEGA_GRAPH,
                     // so require a strong sam_match >= 5 before grafting a tree; partial-VRAM cards benefit from >= 3.
                     const int min_graft_match = engine.can_fuse_draft() ? 5 : 3;
-                    if (omni_tree_on && (all_cached_now || cache_frac_now >= 0.22f) && most > 1 && !use_leviathan &&
+                    if (omni_tree_on && (all_cached_now || cache_frac_now >= 0.22f) && round_most > 1 && !use_leviathan &&
                         s.temperature <= 0.0f && !use.lookup && active_tree == nullptr &&
                         sam_match >= min_graft_match && sam_k >= 2 && use.t >= 2) {
                         const int n_neu = use.t - 1;
                         int div = 0;
                         while (div < n_neu && div < sam_k && d[div] == sam_buf[(size_t) div]) ++div;
-                        if (div == n_neu && sam_k > n_neu && use.t < most) {
-                            const int ext = std::min(most - 1, sam_k);
+                        if (div == n_neu && sam_k > n_neu && use.t < round_most) {
+                            const int ext = std::min(round_most - 1, sam_k);
                             for (int i = n_neu; i < ext; ++i) d[i] = sam_buf[(size_t) i];
                             use.t = ext + 1;
-                        } else if (div < n_neu && div < sam_k && most >= 4 && engine.can_tree_verify(std::min(8, most))) {
+                        } else if (div < n_neu && div < sam_k && round_most >= 4 && engine.can_tree_verify(std::min(8, round_most))) {
                             const int cap = std::min(8, most);
                             const int rem_slots = cap - 1 - div;
                             if (rem_slots >= 2) {
@@ -1722,11 +2436,15 @@ struct Session {
                 } else {
                     strata::poly::dflash2_draw_context().clear();
                 }
+                if (use.t > round_most) use.t = round_most;
                 if (use.t == 1) {
                     engine.clear_fused_draft();
                     if (card_picks) engine.eval_picks();
                     engine.eval(&t, 1, true);
-                    kept.read(&t, 1);
+                    if (!managed) kept.read(&t, 1);
+#ifdef STRATA_KVMEM
+                    if (history_reuse) managed_history.append(&t, 1);
+#endif
                     t = card_picks ? engine.picked(0) : pick(engine.logits());
                     policy.observe(false, 1, 0, 0, count(1, 1));
                     if (lookup_aimd) aimd_win = most;
@@ -1737,7 +2455,7 @@ struct Session {
                 // When Block 1 produced a full confident block (use.t == most == 8, greedy T=0, linear),
                 // extend up to M=15 and verify in ONE zero-replay RO burst_window() (captured CUDA Graph on full-VRAM,
                 // 1-pass bit-plane LM head + cold-expert amortization on 8 GB offload). 100% lossless T=0!
-                if (chain_cascade_on && ask && !use.lookup && active_tree == nullptr && !use_leviathan &&
+                if (!managed && round_most == most && chain_cascade_on && ask && !use.lookup && active_tree == nullptr && !use_leviathan &&
                     s.temperature <= 0.0f && card_picks && use.t == most && most >= 8 && engine.can_burst_window() &&
                     engine.max_burst_window() >= 15) {
                     const int64_t ctx_room = engine.max_context() - draft_pos;
@@ -1895,12 +2613,20 @@ struct Session {
                     engine.eval_picks();
                     if (engine.can_fuse_draft() && active_tree == nullptr && !use.lookup && match < 6 &&
                         engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
-                        r.produced + use.t < max_new)
+                        hold.allow_fuse_draft(r.produced, use.t))
                         engine.fuse_draft_next();
                 }
                 bool fell_back_to_eval = false;
+#ifdef KVMEM_Q4_HAS_TOPK
+                const strata::poly::Q4Candidates* selected = nullptr;
+                const bool small_top_k = managed && !use_leviathan && !follow && !reads_logits && q4_can_reduce(s);
+#endif
                 while (true) {
                     try {
+#ifdef KVMEM_Q4_HAS_TOPK
+                        if (small_top_k) selected = strata::poly::q4_window_for_sampling(engine, w, use.t);
+                        else
+#endif
                         engine.window(w, use.t, active_tree);
                         break;
                     } catch (const std::exception& e) {
@@ -1908,7 +2634,7 @@ struct Session {
                         const bool is_oom = msg.find("out of memory") != std::string::npos ||
                                             msg.find("Out of memory") != std::string::npos ||
                                             msg.find("no VRAM") != std::string::npos;
-                        if (!engine.has_own_blocks() || !is_oom || use.t <= 1) throw;
+                        if (managed || !engine.has_own_blocks() || !is_oom || use.t <= 1) throw;
                         active_tree = nullptr;
                         --use.t;
                         most = std::min(most, use.t);
@@ -1924,7 +2650,7 @@ struct Session {
                             engine.clear_fused_draft();
                             if (card_picks) engine.eval_picks();
                             engine.eval(&t, 1, true);
-                            kept.read(&t, 1);
+                            if (!managed) kept.read(&t, 1);
                             t = card_picks ? engine.picked(0) : pick(engine.logits());
                             policy.observe(false, 1, 0, 0, count(1, 1));
                             fell_back_to_eval = true;
@@ -1994,17 +2720,32 @@ struct Session {
                     }
                     right = n_acc - 1;
                     engine.keep(n_acc, &cpath);
-                    kept.read(acc_toks, n_acc);
+                    if (!managed) kept.read(acc_toks, n_acc);
                 } else {
-                    t = card_picks ? engine.picked(0) : pick(engine.logits_of(0));
+                    const auto pick_row = [&](int row) -> int32_t {
+#ifdef KVMEM_Q4_HAS_TOPK
+                        if (selected) {
+                            const auto& c = selected[row];
+                            return c.ids[sampler.pick(c.values, c.kSize, s, history, rng)];
+                        }
+#endif
+                        return card_picks ? engine.picked(row) : pick(engine.logits_of(row));
+                    };
+                    t = pick_row(0);
                     while (right < use.t - 1 && t == w[right + 1] && (more = show(t, /*flush=*/false)))
-                        t = card_picks ? engine.picked(++right) : pick(engine.logits_of(++right));
+                        t = pick_row(++right);
                     engine.keep(right + 1);
-                    kept.read(w, right + 1);
+                    if (!managed) kept.read(w, right + 1);
+#ifdef STRATA_KVMEM
+                    if (history_reuse) managed_history.append(w, size_t(right + 1));
+#endif
                 }
                 if (use_leviathan) {
                     engine.keep(right + 1);
-                    kept.read(w, right + 1);
+                    if (!managed) kept.read(w, right + 1);
+#ifdef STRATA_KVMEM
+                    if (history_reuse) managed_history.append(w, size_t(right + 1));
+#endif
                 }
                 flush_tokens();
                 r.guessed += use.t - 1;
@@ -2057,7 +2798,25 @@ struct Session {
             }
         }
         flush_decode_window(true);
+#ifdef STRATA_KVMEM
+        if (managed) engine.memory().drain_capture();
+#endif
         r.decode_ms = ms_since(t0);
+#ifdef STRATA_KVMEM
+        if(history_reuse)managed_sessions.complete(engine.memory(),managed_history);
+        if (managed && std::getenv("KVMEM_POLY_DECODE_METRICS"))
+            std::fprintf(stderr, "KVMEM_DECODE produced=%lld exchanges=%llu restored_bytes=%llu ms=%.3f\n",
+                (long long)r.produced, (unsigned long long)(engine.memory().transfers() - decode_transfers),
+                (unsigned long long)(engine.memory().restored_bytes() - decode_restored), r.decode_ms);
+        if (managed && engine.memory_options().mtp && std::getenv("KVMEM_POLY_DECODE_METRICS"))
+            std::fprintf(stderr, "KVMEM_MTP offered=%lld accepted=%lld frontier=%llu\n",
+                (long long)r.guessed, (long long)r.guessed_right, (unsigned long long)engine.memory().stamp().frontier);
+        if (managed && engine.memory_options().disk_mib && std::getenv("KVMEM_POLY_DECODE_METRICS")) {
+            const auto io=engine.memory().io_stats();
+            std::fprintf(stderr,"KVMEM_DECODE_IO read_bytes=%llu written_bytes=%llu\n",
+                (unsigned long long)(io.read_bytes-decode_io.read_bytes),(unsigned long long)(io.written_bytes-decode_io.written_bytes));
+        }
+#endif
         return r;
     }
 };
@@ -2085,9 +2844,43 @@ bool parse_img_keys(const char* v, std::vector<uint64_t>& out) {
     return !out.empty();
 }
 
+bool parse_user_anchors(const char* v, std::vector<std::pair<int64_t, int64_t>>& out) {
+    out.clear();
+    if (!v || !*v) return false;
+    const char* p = v;
+    int64_t prev_end = 0;
+    while (*p) {
+        if (out.size() >= 8) return false;
+        char* end1 = nullptr;
+        errno = 0;
+        const int64_t a = std::strtoll(p, &end1, 10);
+        if (errno || end1 == p || *end1 != ':' || a < prev_end) return false;
+        const char* q = end1 + 1;
+        char* end2 = nullptr;
+        errno = 0;
+        const int64_t b = std::strtoll(q, &end2, 10);
+        if (errno || end2 == q || b <= a) return false;
+        out.push_back({a, b});
+        prev_end = b;
+        if (*end2 == ',') {
+            p = end2 + 1;
+            if (!*p) return false;
+        } else if (*end2 == '\0') {
+            p = end2;
+        } else {
+            return false;
+        }
+    }
+    return !out.empty();
+}
+
 bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
                int64_t& prefix_at, std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only,
-               std::vector<uint64_t>& img_keys, int& req_cvec, const std::vector<int32_t>* bin_ids = nullptr) {
+               std::vector<uint64_t>& img_keys, int& req_cvec,
+               int64_t& query_begin, int64_t& query_end, std::string& cache_owner, int64_t& canonical_end,
+               int64_t& hold_budget, int32_t& hold_end, bool& user_anchor,
+               std::vector<std::pair<int64_t, int64_t>>& user_anchors,
+               const std::vector<int32_t>* bin_ids = nullptr) {
     req_cvec = 1;   // a loaded control vector is on unless a request says cvec=0
     const bool geni = line.rfind("GENI ", 0) == 0;
     prefill_only = false;
@@ -2098,6 +2891,14 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
     pad = -1;
     turn_at = -1;
     prefix_at = -1;
+    query_begin = query_end = -1;
+    canonical_end = -1;
+    hold_budget = 0;
+    hold_end = -1;
+    user_anchor = true;
+    int64_t legacy_anchor_begin = -1, legacy_anchor_end = -1;
+    user_anchors.clear();
+    cache_owner.clear();
     for (;;) {   // key=value tokens, then the file and the ids
         while (*p == ' ') ++p;
         const char* start = p;
@@ -2133,8 +2934,54 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             if (!parse_img_keys(v, img_keys)) img_keys.clear();
         } else if (key == "logit_bias") {
             if (!parse_logit_bias(v, s.logit_bias)) return false;
+        } else if (key == "hold") {
+            if (!strata::poly::parse_hold(v, hold_budget, hold_end)) return false;
+        }
+        else if (key == "query_begin") query_begin = std::strtoll(v, nullptr, 10);
+        else if (key == "query_end") query_end = std::strtoll(v, nullptr, 10);
+        else if (key == "user_anchor") {
+            if (std::strcmp(v, "0") == 0) user_anchor = false;
+            else if (std::strcmp(v, "1") == 0) user_anchor = true;
+            else return false;
+        }
+        else if (key == "user_anchors") {
+            if (!parse_user_anchors(v, user_anchors)) return false;
+        }
+        else if (key == "user_anchor_begin") {
+            char* end = nullptr;
+            errno = 0;
+            if (std::strlen(v) > 20) return false;
+            legacy_anchor_begin = std::strtoll(v, &end, 10);
+            if (errno || end == v || *end || legacy_anchor_begin < -1) return false;
+        }
+        else if (key == "user_anchor_end") {
+            char* end = nullptr;
+            errno = 0;
+            if (std::strlen(v) > 20) return false;
+            legacy_anchor_end = std::strtoll(v, &end, 10);
+            if (errno || end == v || *end || legacy_anchor_end < -1) return false;
+        }
+        else if (key == "canonical_end") {
+            char* end = nullptr;
+            errno = 0;
+            if (std::strlen(v) > 20) return false;
+            canonical_end = std::strtoll(v, &end, 10);
+            if (errno || end == v || *end || canonical_end < -1) return false;
+        }
+        else if (key == "cache_owner") {
+            const std::string hex(v);
+            if (hex.empty() || hex.size() > 512 || hex.size() % 2) return false;
+            auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
+            for (size_t i = 0; i < hex.size(); i += 2) {
+                const auto a = digit(hex[i]), b = digit(hex[i + 1]);
+                if (a < 0 || b < 0) return false;
+                cache_owner.push_back(char(a * 16 + b));
+            }
         }
         // other keys belong to the other engine and are skipped
+    }
+    if (user_anchors.empty() && legacy_anchor_begin >= 0 && legacy_anchor_end > legacy_anchor_begin) {
+        user_anchors.push_back({legacy_anchor_begin, legacy_anchor_end});
     }
     if (prefill_only ? (max_new != 0 || geni) : max_new < 1) return false;
     pictures.clear();
@@ -2169,11 +3016,16 @@ struct Slot {
     int32_t next = 0;               // picked and not fed yet
     long long produced = 0, max_new = 0;
     long long drafts_off = 0, drafts_acc = 0;
+    strata::core::SlotHold hold;
     Sampling s;
     std::mt19937_64 rng{std::random_device{}()};
     std::vector<int32_t> held;      // what its sequence has read: the prompt and the tokens fed since
     std::vector<float> first;       // a prompt read ahead (BCO), all of it: the logits its first token is picked from
     int64_t yielded_unread = 0;     // original unread length before BYIELD preemption (preserves prefill bias gate)
+#ifdef STRATA_KVMEM
+    strata::poly::KvmemHistory managed_history;
+    long long drafts_offered = 0, drafts_accepted = 0;
+#endif
     Clock::time_point t0;
 };
 
@@ -3065,9 +3917,71 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
     return true;
 }
 
+#ifdef STRATA_KVMEM
+// The quote of a loaded engine: what KVMem's caches take on the card now, the largest budget that fits beside the
+// expert arena as it was filled, and the largest that fits if the arena gave way entirely.  Nothing is allocated or
+// resized, and no request is run, so readiness and peak inference memory stay untested.
+static int plan_kvmem_budget(Engine& engine, const Options& o) {
+    if (!engine.kvmem_enabled()) {
+        std::fprintf(stderr, "strata-poly: --kvmem-plan-budget needs --kvmem-budget\n");
+        return 2;
+    }
+    const auto started = Clock::now();
+    const auto& m = engine.memory_options();
+    auto& mem = engine.memory();
+    const auto layout = mem.descriptor().layout;
+    const uint32_t block = m.block_tokens;
+    const uint64_t record = layout.record_bytes, per_token = record / block;
+    const uint64_t payload = uint64_t((mem.capacity() + int(block) - 1) / int(block)) * record;
+    const uint64_t aux = engine.kvmem_aux_device_bytes();
+    const uint64_t free_b = uint64_t(std::max<int64_t>(engine.vram_free_mib(), 0)) << 20;
+    const uint64_t arena = uint64_t(engine.cached_gib() * double(1ull << 30));
+    // What KVMem may use beside the arena as it was filled: the card's free VRAM and what its own caches hold now.
+    const uint64_t envelope = free_b + payload + aux;
+    const uint64_t safety = std::max<uint64_t>(128ull << 20, envelope / 20);
+    const uint32_t context = uint32_t(engine.max_context());
+    const auto window_limit = strata::poly::PolyLayerwise::capacity_limit(mem);
+    const uint32_t minimum = kvmem::minimum_budget_for_keep_bands(block, int64_t(m.sink), int64_t(m.recent));
+    // The largest budget whose payload and buffers fit `room`: the capacity first, then the reserve the answers take.
+    const auto fit = [&](uint64_t room) -> uint32_t {
+        if (room <= aux || per_token == 0) return 0;
+        const uint64_t capacity = (room - aux) / per_token;
+        if (capacity <= m.reserve) return 0;
+        const uint64_t cap = window_limit > m.reserve ? window_limit - m.reserve : 0;
+        return uint32_t(std::min<uint64_t>((capacity - m.reserve) / block * block, cap));
+    };
+    // If the expert arena greedily filled VRAM down below `safety` (e.g. Windows DXGI with post-arena staging),
+    // the arena can yield the missing safety margin without shrinking an already-loaded KVMem budget.
+    const uint64_t arena_for_safety = free_b < safety ? std::min(arena, safety - free_b) : 0;
+    const uint64_t usable = envelope + arena_for_safety > safety ? envelope + arena_for_safety - safety : 0;
+    const uint32_t maximum = fit(usable);
+    const uint32_t maximum_yield = fit(envelope + arena > safety ? envelope + arena - safety : 0);
+    const bool available = payload + aux <= usable && m.budget >= minimum;
+    const auto planning_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count();
+    std::printf("KVMEM_BUDGET_PLAN {\"version\":1,\"available\":%d,\"budget\":%u,\"minimum_budget\":%u,"
+                "\"maximum_budget\":%u,\"maximum_budget_arena_yields\":%u,\"reserve\":%u,\"prefill\":%d,"
+                "\"context\":%u,\"concurrency\":%d,\"kv_storage\":\"%s\",\"payload_bytes_per_token\":%llu,"
+                "\"available_bytes\":%llu,\"runtime_bytes\":%llu,\"safety_bytes\":%llu,\"arena_bytes\":%llu,"
+                "\"dmtp\":%d,\"dmtp_bytes\":%llu,\"planning_us\":%llu}\n",
+                int(available), m.budget, minimum, maximum, maximum_yield, m.reserve, o.prompt_batch, context,
+                engine.sequences() - 1, layout.format.c_str(), (unsigned long long) per_token,
+                (unsigned long long) envelope, (unsigned long long) (payload + aux), (unsigned long long) safety,
+                (unsigned long long) arena, int(engine.dmtp_active()), (unsigned long long) engine.dmtp_vram_bytes(),
+                (unsigned long long) planning_us);
+    std::fflush(stdout);
+    return 0;
+}
+#endif
+
 int serve(Session& ss) {
     Engine& engine = ss.engine;
     std::vector<Slot> slots((size_t) engine.sequences() - 1);
+#ifdef STRATA_KVMEM
+    const bool inkling_slots = engine.kvmem_enabled() && dynamic_cast<strata::poly::Inkling2*>(&engine);
+    const bool dspark_slots = inkling_slots && !slots.empty() && engine.memory_options().mtp && drafting_enabled(engine);
+#else
+    constexpr bool inkling_slots = false;
+#endif
     if (!ss.pinned.empty()) {
         // A file that cannot be used is named and the engine starts without it: the first request that brings the
         // prompt reads it then.
@@ -3104,7 +4018,34 @@ int serve(Session& ss) {
                     ss.conv_cache_disk_mib);
     }
     std::printf("\n");
-    std::printf("READY %d stop\n", engine.max_context());
+#ifdef STRATA_KVMEM
+    if (engine.kvmem_enabled()) {
+        const auto& m = engine.memory_options();
+        std::fprintf(stderr, "KVMEM_BLOCKS block_tokens=%u\n", m.block_tokens);
+        char scoring[384];
+        if (m.layerwise())
+            std::snprintf(scoring, sizeof(scoring), "recall_strategy=layerwise current_layer_q=1 query_replay=0 "
+                          "position_policy=original max_evaluation_tokens=%u",
+                          std::min(uint32_t(engine.max_rows()), m.reserve - m.block_tokens));
+        else
+            std::snprintf(scoring, sizeof(scoring), "query_scorer=%s graph_alpha=%.6g query_max_tokens=%u query_replay_max_tokens=%u",
+                          kvmem::query_scorer_name(m.scorer), m.graph_alpha, m.query_max_tokens, m.replay_max_tokens);
+        std::printf("INFO backend=polystrata kvmem=1 kvmem_budget=%u kvmem_reserve=%u kvmem_host_mib=%llu "
+                    "kvmem_block_tokens=%u kvmem_sink_tokens=%u kvmem_recent_tokens=%u kvmem_sink_source=%s kvmem_recent_source=%s "
+                    "kv_type=%s history_reuse=%d history_scope=%s kvmem_sessions=%u mtp=%d mtp_drafts=%d dmtp=%d vision=%d ssd=%d kvmem_disk_mib=%llu %s sample_thinking=%d batch_mtp=%d slot_cache=1 storage_scope=process gpu_scope=single\n",
+                    m.budget, m.reserve, (unsigned long long) m.host_mib, m.block_tokens,
+                    m.sink, m.recent, kvmem::keep_source_name(m.sink_source), kvmem::keep_source_name(m.recent_source),
+                    engine.int8k() ? "int8k" : engine.int8() ? "int8" :
+                    engine.kv_format() == int(KvFmt::kFp8) ? "fp8" :
+                    engine.memory().descriptor().layout.format.find("q8_0") != std::string::npos ? "q8_0" : "f16", int(m.history_reuse),
+                    m.sessions > 1 ? "prefix_pool" : "current", m.sessions, int(m.mtp && drafting_enabled(engine)),
+                    m.mtp ? engine.max_window() - 1 : 0, int(engine.dmtp_active()),
+                    int(!m.layerwise() && engine.sees()), int(m.disk_mib > 0), (unsigned long long) m.disk_mib,
+                    scoring,
+                    int(m.sample_thinking), int(dspark_slots || engine.steps_guesses()));
+    }
+#endif
+    std::printf("READY %d stop hold holdb\n", engine.max_context());
     std::fflush(stdout);
     // READY goes to the server alone: without this line the log of an engine that waits for its first request ends
     // where the log of one that hangs before READY does (#195)
@@ -3242,6 +4183,132 @@ int serve(Session& ss) {
         std::vector<int32_t> l = engine.take_lost_all();
         if (!l.empty()) lost(strata::poly::BasinKvBlockLost(std::move(l)), seq0_busy);
     };
+#ifdef KVMEM_Q4_HAS_TOPK
+    const auto* sample_draft = std::getenv("KVMEM_POLY_QWEN4_DRAFT_SAMPLE");
+    const bool couple_draft = !sample_draft || std::strcmp(sample_draft, "0") != 0;
+    using Proposal = Sampler::Proposal<strata::poly::Q4Candidates::kKeep>;
+    std::vector<Proposal> proposals;
+#endif
+    // Only committed inputs are in held and in the retained checkpoint. The last emitted token is still pending.
+    const auto finish_slot = [&](size_t b, const char* finish) {
+        Slot& sl = slots[b];
+#ifdef STRATA_KVMEM
+        if (engine.kvmem_enabled()) engine.drain_sequence_capture(int(b) + 1);
+#endif
+        std::printf("BDONE %zu %lld %s %.1f", b, sl.produced, finish, ms_since(sl.t0));
+#ifdef STRATA_KVMEM
+        if (dspark_slots) std::printf(" drafts=%lld:%lld", sl.drafts_offered, sl.drafts_accepted);
+        else
+#endif
+        std::printf("%s", strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+        std::printf("\n");
+        sl.active = false;
+#ifdef STRATA_KVMEM
+        if (engine.kvmem_enabled() && engine.memory_options().history_reuse) {
+            engine.bind(int(b) + 1);
+            try {
+                const auto stamp = engine.memory().stamp();
+                const bool admitted = stamp.valid && ss.managed_sessions.admit_history(
+                    std::min<uint64_t>(stamp.frontier, sl.managed_history.size()));
+                std::shared_ptr<const strata::poly::KvmemCheckpoint> checkpoint;
+                if (admitted) {
+                    checkpoint = ss.managed_sessions.checkpoint(engine.memory(), sl.managed_history, sl.held.size(), false);
+                    if (checkpoint) {
+                        sl.managed_history.remember(checkpoint);
+                    } else {
+                        // Under pressure an input fallback can outrank the new endpoint.
+                        // Park only the exact accepted prefix proved by the retained state.
+                        auto prior = sl.managed_history.latest();
+                        if (prior && prior->identity.stamp.valid && prior->identity.stamp.session == stamp.session &&
+                            prior->identity.stamp.frontier <= stamp.frontier &&
+                            ss.managed_sessions.admit_history(prior->identity.stamp.frontier) &&
+                            ss.managed_sessions.make_archive_room(engine.memory()))
+                            checkpoint = std::move(prior);
+                    }
+                }
+                if (checkpoint) {
+                    auto entry = std::make_unique<strata::poly::KvmemSessions::Entry>();
+                    entry->memory = engine.memory().park(*checkpoint);
+                    sl.managed_history.truncate(int64_t(checkpoint->identity.stamp.frontier));
+                    entry->history = std::move(sl.managed_history);
+                    ss.managed_sessions.save(std::move(entry));
+                } else sl.managed_history.clear();
+            } catch (const std::exception& e) {
+                engine.memory().invalidate();
+                sl.managed_history.clear();
+                std::fprintf(stderr, "KVMEM_BATCH retain failed slot=%zu: %s\n", b, e.what());
+            }
+            sl.held.clear();
+        }
+#endif
+    };
+    const auto finish_reason = [&](const Slot& sl, int32_t token, long long produced,
+                                   const strata::core::SlotHold& hold) -> const char* {
+        return strata::poly::slot_finish_reason(
+            ss.is_eos(token), sl.stop, produced, sl.max_new,
+            (long long) sl.held.size(), engine.max_context(), hold);
+    };
+    const auto emit = [&](size_t b, int32_t token) {
+        Slot& sl = slots[b];
+        ++sl.produced;
+        strata::core::slot_hold_emitted(sl.hold, token);
+        std::printf("BT %zu %d\n", b, (int) token);
+        const char* finish = finish_reason(sl, token, sl.produced, sl.hold);
+        if (finish) finish_slot(b, finish);
+        return finish == nullptr;
+    };
+#ifdef STRATA_KVMEM
+    const auto dspark_step = [&](size_t b) {
+        Slot& sl = slots[b];
+        engine.bind(int(b) + 1);
+        const auto pick = [&](const float* logits) {
+            return (int32_t) samplers[b].pick(logits, engine.n_vocab(), sl.s, sl.held, sl.rng);
+        };
+        std::array<int32_t, strata::spec::DraftPolicy::kMaxT> window;
+        window[0] = sl.next;
+        int rows = 1;
+        if (!sl.stop) {
+            const long long cap = strata::core::slot_cap(sl.max_new, sl.hold);
+            const int limit = int(std::min<long long>({engine.max_window(), (long long) window.size(),
+                cap - sl.produced, engine.max_context() - engine.pos() - 1}));
+            for (; rows < limit; ++rows) {
+                float probability = 0.f;
+                window[rows] = engine.draft(window[rows - 1], rows - 1, &probability);
+                if (!(probability > 0.f)) break;
+            }
+        }
+        int committed = 1;
+        if (rows == 1) {
+            engine.eval(window.data(), 1, true);
+            sl.held.push_back(window[0]);
+            sl.next = pick(engine.logits());
+            sl.held.pop_back();
+        } else {
+            engine.window(window.data(), rows);
+            const size_t held = sl.held.size();
+            sl.held.push_back(window[0]);
+            sl.next = pick(engine.logits_of(0));
+            strata::core::SlotHold sim_hold = sl.hold;
+            while (committed < rows && sl.next == window[committed]) {
+                ++sl.drafts_accepted;
+                strata::core::slot_hold_emitted(sim_hold, sl.next);
+                if (finish_reason(sl, sl.next, sl.produced + committed, sim_hold)) break;
+                sl.held.push_back(sl.next);
+                sl.next = pick(engine.logits_of(committed++));
+            }
+            sl.held.resize(held);
+            engine.keep(committed);
+            sl.drafts_offered += rows - 1;
+        }
+        if (engine.memory_options().history_reuse)
+            sl.managed_history.append(window.data(), size_t(committed));
+        for (int i = 0; i < committed; ++i) {
+            sl.held.push_back(window[i]);
+            if (i != 0) emit(b, window[i]);
+        }
+        emit(b, sl.next);
+    };
+#endif
     const auto step = [&](bool seq0_busy = false) -> bool {
         drain_lost(seq0_busy);
         seqs.clear();
@@ -3250,10 +4317,45 @@ int serve(Session& ss) {
         guess.clear();
         for (size_t b = 0; b < slots.size(); ++b)
             if (slots[b].active) {
-                seqs.push_back((int) b + 1);
+#ifdef STRATA_KVMEM
+                if(engine.kvmem_enabled()) {
+                    try {
+                        engine.bind(int(b)+1);
+                        engine.memory().before(1);
+                    } catch(const std::exception& e) {
+                        std::fprintf(stderr,"KVMEM_BATCH slot=%zu failed: %s\n",b,e.what());
+                        std::printf("BDONE %zu %lld error %.1f\n",b,slots[b].produced,ms_since(slots[b].t0));
+                        slots[b].active=false;slots[b].held.clear();slots[b].managed_history.clear();
+                        engine.memory().invalidate();
+                        continue;
+                    }
+                }
+#endif
+                seqs.push_back((int)b+1);
                 feed.push_back(slots[b].next);
                 which.push_back(b);
             }
+        if(seqs.empty()) {engine.bind(0);std::fflush(stdout);return true;}
+#ifdef STRATA_KVMEM
+        if (dspark_slots) {
+            for (size_t b : which) {
+                try {
+                    dspark_step(b);
+                } catch (const strata::poly::KvFull& e) {
+                    std::fprintf(stderr, "strata-poly: batch slot %zu: %s\n", b, e.what());
+                    finish_slot(b, "length");
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "strata-poly: batch slot %zu: %s\n", b, e.what());
+                    std::printf("ERR %s\n", e.what());
+                    std::fflush(stdout);
+                    return false;
+                }
+            }
+            engine.bind(0);
+            std::fflush(stdout);
+            return true;
+        }
+#endif
         // --batch-mtp: each slot's draft block guesses the token after its next one, and the step checks it
         const bool guessing = engine.steps_guesses();
         // every slot greedy with no penalty or logit_bias: the card picks, Sampler::pick()'s most_likely() to the token
@@ -3261,7 +4363,7 @@ int serve(Session& ss) {
         // Opt-in Hybrid DFlash2 (STRATA_POLY_HYBRID_DF2=1): when exactly one batch slot is active,
         // seq 0 is idle, and no new stdin command is queued, run that lone slot through DFlash2
         // block verify (preserving blk.40 KV/hn_ for instant lossless handoff to --batch-mtp on active>=2).
-        if (which.size() == 1 && !seq0_busy && engine.hybrid_df2_active() && engine.max_window() > 1 &&
+        if (!engine.kvmem_enabled() && which.size() == 1 && !seq0_busy && engine.hybrid_df2_active() && engine.max_window() > 1 &&
             !lines.has_waiting()) {
             const size_t b = which[0];
             Slot& sl = slots[b];
@@ -3480,6 +4582,12 @@ int serve(Session& ss) {
             }
         }
         solo_df2.prefetched = false;
+#ifdef KVMEM_Q4_HAS_TOPK
+        const strata::poly::Q4Candidates* selected = nullptr;
+        proposals.clear();
+        const bool small_top_k = (!guessing || !ss.leviathan) && which.size() >= 2 && engine.kvmem_enabled() &&
+            std::all_of(which.begin(), which.end(), [&](size_t b) { return q4_can_reduce(slots[b].s); });
+#endif
         if (ss.trace_events && !bdec_open) {
             bdec_open = true;
             bdec_t0 = Clock::now();
@@ -3492,7 +4600,7 @@ int serve(Session& ss) {
         try {
             if (guessing) {
                 // #2005 batch MTP chain cap: only draft up to the slots the verify step can carry (and skip slots
-                // already finishing on feed[i]), rotating fairly across active slots.
+                // already finishing on feed[i] or one token from a hold), rotating fairly across active slots.
                 guess.assign(seqs.size(), -1);
                 const int row_budget = std::max(0, engine.step_rows_alone() - (int) seqs.size());
                 const int cap = ss.batch_mtp_cap > 0 ? std::min(row_budget, ss.batch_mtp_cap) : row_budget;
@@ -3506,6 +4614,7 @@ int serve(Session& ss) {
                         const size_t idx = (start + k) % n_act;
                         const Slot& sl = slots[which[idx]];
                         if (sl.stop || sl.produced + 1 >= sl.max_new ||
+                            (sl.hold.on && sl.produced + 1 >= sl.hold.n) ||
                             (long long) sl.held.size() + 3 > engine.max_context())
                             continue;
                         draft_seqs.push_back(seqs[idx]);
@@ -3514,13 +4623,46 @@ int serve(Session& ss) {
                     }
                     if (!draft_seqs.empty()) {
                         draft_out.resize(draft_seqs.size());
-                        engine.draft_many(draft_seqs.data(), draft_feed.data(), (int) draft_seqs.size(), draft_out.data());
-                        for (size_t j = 0; j < draft_idx.size(); ++j) guess[draft_idx[j]] = draft_out[j];
+#ifdef KVMEM_Q4_HAS_TOPK
+                        const strata::poly::Q4Candidates* compact = nullptr;
+                        if (couple_draft && small_top_k)
+                            compact = strata::poly::q4_draft_for_sampling(engine, draft_seqs.data(), draft_feed.data(),
+                                                                        int(draft_seqs.size()), draft_out.data());
+                        else
+#endif
+                            engine.draft_many(draft_seqs.data(), draft_feed.data(), (int) draft_seqs.size(), draft_out.data());
+#ifdef KVMEM_Q4_HAS_TOPK
+                        size_t row = 0;
+                        if (compact) proposals.resize(n_act);
+#endif
+                        for (size_t j = 0; j < draft_idx.size(); ++j) {
+                            const size_t idx = draft_idx[j];
+                            guess[idx] = draft_out[j];
+#ifdef KVMEM_Q4_HAS_TOPK
+                            if (compact && draft_out[j] >= 0) {
+                                // The step will reuse the staging buffer. Retain q for
+                                // each drafted slot, skipping any rows omitted by Pressure.
+                                const auto& c = compact[row++];
+                                Slot& sl = slots[which[idx]];
+                                guess[idx] = samplers[which[idx]].propose(c.values, c.ids, c.kSize, sl.s, sl.held,
+                                                                          sl.rng, proposals[idx]);
+                            }
+#endif
+                        }
                         batch_mtp_rr = (start + 1) % n_act;
                     }
                 }
                 if (on_card) engine.step_picks();
-                engine.step(seqs.data(), feed.data(), (int) seqs.size(), guess.data());
+#ifdef KVMEM_Q4_HAS_TOPK
+                if (small_top_k)
+                    selected = strata::poly::q4_step_for_sampling(engine, seqs.data(), feed.data(), int(seqs.size()), guess.data());
+                else
+#endif
+                    engine.step(seqs.data(), feed.data(), (int) seqs.size(), guess.data());
+#ifdef KVMEM_Q4_HAS_TOPK
+            } else if (small_top_k) {
+                selected = strata::poly::q4_step_for_sampling(engine, seqs.data(), feed.data(), int(seqs.size()));
+#endif
             } else {
                 if (on_card) engine.step_picks();
                 engine.step(seqs.data(), feed.data(), (int) seqs.size());
@@ -3601,8 +4743,9 @@ int serve(Session& ss) {
         }
         // whether a slot's answer ends with t, its next token
         const auto ends = [&](const Slot& sl, int32_t t) {
-            return ss.is_eos(t) || sl.stop || sl.produced + 1 >= sl.max_new ||
-                   (long long) sl.held.size() + 2 > engine.max_context();
+            strata::core::SlotHold next_hold = sl.hold;
+            strata::core::slot_hold_emitted(next_hold, t);
+            return finish_reason(sl, t, sl.produced + 1, next_hold) != nullptr;
         };
         // A slot's picks are its own (its sampler, history and generator), and a pick reads the whole vocabulary:
         // the CPU's threads take a slot each, where one thread took 1.1 ms of a 16-slot step.  A guess that is what
@@ -3612,12 +4755,28 @@ int serve(Session& ss) {
             Slot& sl = slots[which[(size_t) i]];
             Sampler& sp = samplers[which[(size_t) i]];
             const auto pick = [&](int row) {
+#ifdef KVMEM_Q4_HAS_TOPK
+                if (selected) {
+                    const auto& c = selected[row];
+                    return c.ids[sp.pick(c.values, c.kSize, sl.s, sl.held, sl.rng)];
+                }
+#endif
                 return on_card ? engine.picked(row)
                                : (int32_t) sp.pick(engine.logits_of(row), engine.n_vocab(), sl.s, sl.held, sl.rng);
             };
             const bool lev = ss.leviathan && !on_card && sl.s.temperature > 0.f && guessing && guess[(size_t) i] >= 0;
             int32_t t = 0;
             bool accepted = false;
+#ifdef KVMEM_Q4_HAS_TOPK
+            if (!proposals.empty() && proposals[i].n > 0) {
+                const auto& q = proposals[i];
+                const int r = row_of[i];
+                const auto* c = selected ? &selected[r] : nullptr;
+                accepted = sp.verify_leviathan(c ? c->values : engine.logits_of(r), c ? c->kSize : engine.n_vocab(),
+                                               sl.s, sl.held, sl.rng, guess[i], q.ids, q.weights, q.n, t,
+                                               c ? c->ids : nullptr, engine.n_vocab());
+            } else
+#endif
             if (lev) {
                 accepted = sp.verify_leviathan(engine.logits_of(row_of[(size_t) i]), engine.n_vocab(), sl.s, sl.held,
                                                sl.rng, guess[(size_t) i], nullptr, nullptr, 0, t);
@@ -3632,46 +4791,10 @@ int serve(Session& ss) {
             picked[2 * (size_t) i + 1] = pick(row_of[(size_t) i] + 1);
             sl.held.pop_back();
         });
-        for (size_t i = 0; i < which.size(); ++i) {
-            Slot& sl = slots[which[i]];
-            if (guessing && guess[i] >= 0) {
-                ++sl.drafts_off;
-                if (!ends(sl, picked[2 * i]) && picked[2 * i + 1] >= 0) ++sl.drafts_acc;
-            }
-            // a token for the slot: false when its answer ends with it
-            const auto emit = [&](int32_t t) {
-                ++sl.produced;
-                std::printf("BT %zu %d\n", which[i], (int) t);
-                const char* fin = ss.is_eos(t) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
-                                : (long long) sl.held.size() + 2 > engine.max_context() ? "length" : nullptr;
-                if (fin) {
-                    std::printf("BDONE %zu %lld %s %.1f%s\n", which[i], sl.produced, fin, ms_since(sl.t0),
-                                strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
-                    sl.active = false;
-                }
-                return fin == nullptr;
-            };
-            int32_t t = picked[2 * i];
-            if (emit(t) && picked[2 * i + 1] >= 0) {
-                sl.held.push_back(t);
-                kept[i] = 2;
-                t = picked[2 * i + 1];
-                emit(t);
-            }
-            sl.next = t;
-        }
-        if (ss.trace_events) {
-            ++bdec_steps;
-            bdec_slots_max = std::max(bdec_slots_max, (int) which.size());
-            for (size_t i = 0; i < which.size(); ++i) {
-                bdec_tokens += kept[i];   // one BT, and a second when the slot's guess let it go on
-                if (guessing && guess[i] >= 0) {
-                    ++bdec_drafts_off;
-                    bdec_drafts_acc += guess[i] == picked[2 * i];   // (a match counts when it ends the answer)
-                }
-            }
-        }
+        // A final BT can park its sequence. Settle the verified input prefix
+        // before emit() is allowed to hand the slot to another conversation.
         if (guessing) {
+            for (size_t i = 0; i < which.size(); ++i) kept[i] = picked[2 * i + 1] >= 0 ? 2 : 1;
             try {
                 engine.keep_step(kept.data());
             } catch (const std::exception& e) {
@@ -3693,7 +4816,40 @@ int serve(Session& ss) {
                 return false;
             }
         }
+        for (size_t i = 0; i < which.size(); ++i) {
+            Slot& sl = slots[which[i]];
+            if (guessing && guess[i] >= 0) {
+                ++sl.drafts_off;
+                if (!ends(sl, picked[2 * i]) && picked[2 * i + 1] >= 0) ++sl.drafts_acc;
+            }
+#ifdef STRATA_KVMEM
+            if (engine.kvmem_enabled() && engine.memory_options().history_reuse) sl.managed_history.append(&feed[i], 1);
+#endif
+            int32_t t = picked[2 * i];
+            if (emit(which[i], t) && picked[2 * i + 1] >= 0) {
+                sl.held.push_back(t);
+#ifdef STRATA_KVMEM
+                if (engine.kvmem_enabled() && engine.memory_options().history_reuse) sl.managed_history.append(&t, 1);
+#endif
+                t = picked[2 * i + 1];
+                emit(which[i], t);
+            }
+            sl.next = t;
+        }
+        if (ss.trace_events) {
+            ++bdec_steps;
+            bdec_slots_max = std::max(bdec_slots_max, (int) which.size());
+            for (size_t i = 0; i < which.size(); ++i) {
+                bdec_tokens += kept[i];   // one BT, and a second when the slot's guess let it go on
+                if (guessing && guess[i] >= 0) {
+                    ++bdec_drafts_off;
+                    bdec_drafts_acc += guess[i] == picked[2 * i];   // (a match counts when it ends the answer)
+                }
+            }
+        }
         drain_lost(seq0_busy);   // the step's own commits that lost a block (its readback finished them)
+        engine.bind(0);
+        std::fflush(stdout);
         if (ss.trace_events) flush_batch_decode_window(!writing());
         std::fflush(stdout);
         return true;
@@ -3701,8 +4857,45 @@ int serve(Session& ss) {
     // A prompt that goes on from what a slot's sequence holds, further than from what sequence 0 holds, starts
     // from a copy of that: a request that left its slot to write alone again (with guesses), or the next turn of
     // a conversation a slot answered.
-    const auto from_slot = [&](const std::vector<int32_t>& ids, int64_t* yielded_unread_out = nullptr,
-                               size_t* yielded_slot_out = nullptr) {
+    const auto from_slot = [&](const std::vector<int32_t>& ids, const std::string& owner = {},
+                               int64_t* yielded_unread_out = nullptr, size_t* yielded_slot_out = nullptr) {
+        (void)owner;
+#ifdef STRATA_KVMEM
+        if(engine.kvmem_enabled()) {
+            // Completed histories are parked globally. A yielded prompt still
+            // owns an accepted prefix in its idle slot; move that owner back
+            // before the ordinary prefix planner decides where to resume.
+            size_t best=slots.size(),most=ss.managed_history.observed_prefix(ids,pictures.identity);
+            for(size_t b=0;b<slots.size();++b)if(!slots[b].active && !slots[b].held.empty()) {
+                const auto common=slots[b].managed_history.observed_prefix(ids,pictures.identity);
+                // Only a complete accepted continuation may adopt an idle GPU
+                // binding. Partial forks use the immutable native catalog.
+                if(!common || common!=slots[b].managed_history.size() || ids.size()<=common)continue;
+                if(common>most) {best=b;most=common;}
+            }
+            if(best==slots.size())return;
+            if (yielded_unread_out) *yielded_unread_out = slots[best].yielded_unread;
+            if (yielded_slot_out) *yielded_slot_out = best;
+            engine.bind(0);
+            try {
+                const auto cp=ss.managed_history.latest();
+                if(cp && engine.memory().stamp().valid && ss.managed_sessions.admit_history(cp->identity.stamp.frontier) &&
+                   ss.managed_sessions.make_archive_room(engine.memory())) {
+                    auto entry=std::make_unique<strata::poly::KvmemSessions::Entry>();
+                    entry->memory=engine.memory().park(*cp);
+                    ss.managed_history.truncate(int64_t(cp->identity.stamp.frontier));
+                    entry->history=std::move(ss.managed_history);
+                    ss.managed_sessions.save(std::move(entry));
+                }
+            } catch(const std::exception& e) {
+                std::fprintf(stderr,"KVMEM_BATCH current prefix retention skipped: %s\n",e.what());
+            }
+            engine.move_memory_seq(int(best)+1,0);
+            ss.managed_history=std::move(slots[best].managed_history);
+            slots[best].held.clear();
+            return;
+        }
+#endif
         const auto common = [&](const std::vector<int32_t>& a) {
             size_t n = 0;
             while (n < a.size() && n < ids.size() && a[n] == ids[n]) ++n;
@@ -3763,6 +4956,17 @@ int serve(Session& ss) {
         ss.kept.adopt(slots[best].held);
     };
     int admit = -1, gives_to = -1;
+    bool read_in_slot = false;
+#ifdef STRATA_KVMEM
+    // A session catalog already owns completed histories. A new batched
+    // admission can use its final sequence for prefill as well as decode.
+    // Keep solo state, yielded prefixes and speculative batches on their
+    // established handoff path.
+    const char* direct_option = std::getenv("KVMEM_POLY_DIRECT_SLOTS");
+    const bool direct_slots = direct_option && std::strcmp(direct_option, "1") == 0 &&
+        engine.kvmem_enabled() && engine.memory_options().history_reuse &&
+        engine.memory_options().sessions > 1 && !engine.memory_options().mtp && !drafting_enabled(engine);
+#endif
     // BCO <slot> <id,id,...> (Strata's protocol; STRATA_COALESCE_PREFILL on the server): a waiting request's prompt,
     // read into that idle slot's sequence in the same pass as the next BGEN's.  All but its last token: its own BGEN
     // finds the rest in the slot (from_slot()) and reads that one.  BCOK <slot> <tokens> says the slot holds them.
@@ -3828,7 +5032,7 @@ int serve(Session& ss) {
         for (const std::string& l : lines.take("BYIELD")) to = l.size() > 7 ? std::atoi(l.c_str() + 7) : -1;
         const int64_t piece_lim = ss.piece_max_tokens > 0 ? ss.piece_max_tokens : (int64_t) engine.max_rows();
         const int64_t yield_min = ss.prefill_slice.byield_min_remaining(piece_lim, cached);
-        if (to >= 0 && to < (int) slots.size() && !slots[(size_t) to].active && (admit < 0 || to == admit) && text &&
+        if (!inkling_slots && to >= 0 && to < (int) slots.size() && !slots[(size_t) to].active && (admit < 0 || to == admit) && text &&
             ids_n - at > yield_min) {
             gives_to = to;
             return false;
@@ -3839,6 +5043,9 @@ int serve(Session& ss) {
         const Clock::time_point t0 = Clock::now();
         bool traced_between = false;
         int burst_steps = 0;
+#ifdef STRATA_KVMEM
+        int steps = 0;
+#endif
         while (writing() && ss.prefill_slice.decode_burst_continue(burst_steps, ms_since(t0), piece_ms, cached)) {
             if (burst_steps > 0) drain_bstop_active();
             if (ss.trace_events && !traced_between) {
@@ -3860,8 +5067,23 @@ int serve(Session& ss) {
             }
             ++burst_steps;
             ss.maybe_shrink_host_ram(false);
+#ifdef STRATA_KVMEM
+            // Managed reads also pay for archiving and feedback. Avoid charging
+            // a whole extra decode step to every prompt chunk when the remaining
+            // slice is shorter than a step. Always let active slots make progress.
+            if (engine.kvmem_enabled()) {
+                ++steps;
+                const double elapsed = ms_since(t0);
+                // While admitting a long cached continuation, give all
+                // writers one step per prompt piece, then fill the batch.
+                // Keep the normal time slice for cold or short reads.
+                if (direct_slots && read_in_slot && resume >= int64_t(engine.memory_options().budget)) break;
+                if (elapsed + elapsed / steps > 0.5 * piece_ms) break;
+            }
+#endif
         }
         ss.maybe_shrink_host_ram(false);
+        engine.bind(read_in_slot ? admit + 1 : 0);
         ss.piece_calls = writing() ? 1 : kPiece;
         ss.piece_max_tokens = ss.prefill_slice.next_chunk(engine.max_rows(), writing(), all_cached_now());
         if (traced_between) {
@@ -3933,6 +5155,7 @@ int serve(Session& ss) {
         // BGEN <slot> <max_new> ... reads the prompt and picks its first token as GEN 1 does, then the request goes
         // on in that slot (BADM <slot> 1), or ends there (BADM <slot> 0)
         admit = -1;
+        read_in_slot = false;
         gives_to = -1;
         long long admit_max = 0;
         std::vector<CoReq> co_set = std::move(co_pending);   // the BCOs before this line are this line's alone
@@ -3958,6 +5181,9 @@ int serve(Session& ss) {
         std::vector<int32_t> ids;
         int32_t pad = -1;
         int64_t turn_at = -1, prefix_at = -1;
+        int64_t query_begin = -1, query_end = -1;
+        std::string cache_owner;
+        int64_t canonical_end = -1;
         std::string file;
         // VRAM [reserve_mib], the server's POST /v1/vram: the expert cache sized again between requests, to leave
         // that much VRAM to other programs; alone, back to what the engine started with
@@ -4320,9 +5546,13 @@ int serve(Session& ss) {
             continue;
         }
         bool req_prefill_only = false;
+        bool user_anchor = true;
+        std::vector<std::pair<int64_t, int64_t>> user_anchors;
+        int64_t hold_budget = 0;
+        int32_t hold_end = -1;
         std::vector<uint64_t> img_keys;
         int req_cvec = 1;
-        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, req_cvec, &bin_ids)) {
+        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, req_cvec, query_begin, query_end, cache_owner, canonical_end, hold_budget, hold_end, user_anchor, user_anchors, &bin_ids)) {
             std::printf("ERR bad request\n");
             std::fflush(stdout);
             continue;
@@ -4397,11 +5627,26 @@ int serve(Session& ss) {
                 std::printf("T %d\n", (int) first);
                 std::fflush(stdout);
                 r.produced = 1;
-                r.finish = ss.is_eos(first) ? "stop" : lines.stop.load() ? "cancel" : "length";
+                strata::poly::SoloHold adm_hold = strata::poly::SoloHold::make(hold_budget, hold_end, 1, admit_max);
+                const char* adm_fin = adm_hold.on_emit(first, 1, ss.is_eos(first), lines.stop.load());
+                r.finish = adm_fin ? adm_fin : "length";
             } else {
-                engine.bind(0);
-                from_slot(ids, &resumed_yielded_unread, &yielded_slot);
-                if (resumed_yielded_unread == 0 && admit >= 0 && (size_t) admit < slots.size() &&
+                read_in_slot = inkling_slots && admit >= 0;
+#ifdef STRATA_KVMEM
+                if (direct_slots && admit >= 0 && !ss.managed_history.size() &&
+                    !slots[size_t(admit)].managed_history.size() && pictures.at.empty() &&
+                    std::none_of(slots.begin(), slots.end(), [](const Slot& slot) {
+                        return !slot.active && !slot.held.empty();
+                    }))
+                    read_in_slot = true;
+#endif
+                engine.bind(read_in_slot ? admit + 1 : 0);
+#ifdef STRATA_KVMEM
+                if (read_in_slot) ss.managed_history = std::move(slots[(size_t) admit].managed_history);
+                else
+#endif
+                    from_slot(ids, cache_owner, &resumed_yielded_unread, &yielded_slot);
+                if (!read_in_slot && resumed_yielded_unread == 0 && admit >= 0 && (size_t) admit < slots.size() &&
                     slots[(size_t) admit].yielded_unread > 0 && slots[(size_t) admit].held.size() < ids.size() &&
                     std::equal(slots[(size_t) admit].held.begin(), slots[(size_t) admit].held.end(), ids.begin())) {
                     resumed_yielded_unread = slots[(size_t) admit].yielded_unread;
@@ -4427,7 +5672,7 @@ int serve(Session& ss) {
                     co_rows += (int64_t) c.ids.size() - 1;
                     ss.co_read.push_back({c.slot + 1, c.ids.data(), (int) c.ids.size() - 1});
                 }
-                engine.bind(0);
+                engine.bind(read_in_slot ? admit + 1 : 0);
                 ids_n = n;
                 text = pictures.at.empty();
                 ss.piece_calls = writing() ? 1 : kPiece;
@@ -4446,7 +5691,7 @@ int serve(Session& ss) {
                 pp_chunk_t0 = Clock::now();
                 pp_prev_at = 0;
                 std::function<void()> capture_prefix;
-                if (ss.flags.o.auto_prefix_mib > 0 && pictures.at.empty() && prefix_at > 0 && prefix_at < n) {
+                if (!engine.kvmem_enabled() && ss.flags.o.auto_prefix_mib > 0 && pictures.at.empty() && prefix_at > 0 && prefix_at < n) {
                     capture_prefix = [&]() {
                       try {
                         ss.drain_completed_prefix_saves();
@@ -4481,10 +5726,14 @@ int serve(Session& ss) {
                 // the answer's tokens: generate() flushes after each one it shows on its own and once after the
                 // tokens a verify step accepts, before the answer can end
                 const std::function<void()> flush_stdout = []() { std::fflush(stdout); };
+#ifdef STRATA_KVMEM
+                if (engine.kvmem_enabled() && admit >= 0) engine.memory().admit(uint64_t(n) + uint64_t(admit_max));
+#endif
                 r = ss.generate(
                     ids, pictures, pad, turn_at, max_new, s, lines.stop,
                     [&](int32_t t) {
                         first = t;
+                        if (engine.pos() % 64 == 0) engine.elastic_info();
                         std::printf("T %d\n", (int) t);
                     },
                     [&](int64_t at, int64_t total, double ms, bool first) {
@@ -4497,19 +5746,43 @@ int serve(Session& ss) {
                                 pp_prev_st = engine.stats();
                                 pp_chunk_t0 = Clock::now();
                             }
+#ifdef STRATA_KVMEM
+                            if (engine.kvmem_enabled()) {
+                                const auto& cache = ss.cache_observation;
+                                std::printf("CACHE_REUSE planned_cached_tokens=%lld actual_cached_tokens=%lld cache_source=%s cache_semantics_revision=2 restore_path=%s\n",
+                                    (long long) cache.planned, (long long) cache.actual, cache.source, Session::restore_path(cache.source));
+                                if (std::getenv("KVMEM_POLY_SESSION_METRICS"))
+                                    std::fprintf(stderr, "KVMEM_REUSE planned_tokens=%lld actual_tokens=%lld source=%s owner_bytes=%zu mode=%s query_begin=%lld query_end=%lld requested_query_begin=%lld requested_query_end=%lld\n",
+                                        (long long) cache.planned, (long long) cache.actual, cache.source, cache_owner.size(), admit >= 0 ? "admit" : "solo",
+                                        (long long) cache.query_begin, (long long) cache.query_end, (long long) query_begin, (long long) query_end);
+                            }
+#endif
                             std::printf("RESUME %lld\n", (long long) at);
                         } else {
                             if (ss.trace_events) trace_prefill_chunk(at, total);
+#ifdef STRATA_KVMEM
+                            if (engine.kvmem_enabled() && strata::poly::active_kvmem_prompt_timing()) {
+                                const auto* pt = strata::poly::active_kvmem_prompt_timing();
+                                std::printf("PP %lld %lld %.0f %.1f compute_ms=%.1f kvmem_ms=%.1f\n",
+                                            (long long) at, (long long) total, ms,
+                                            ms > 0.0 ? 1000.0 * (double) (at - resume) / ms : 0.0,
+                                            pt->live_compute_ms(), pt->total_kvmem_ms());
+                            } else
+#endif
                             std::printf("PP %lld %lld %.0f %.1f\n", (long long) at, (long long) total, ms,
                                         ms > 0.0 ? 1000.0 * (double) (at - resume) / ms : 0.0);
                         }
                         std::fflush(stdout);
                     },
                     (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, prefix_at,
-                    resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout);
+                    resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout,
+                    query_begin, query_end, cache_owner, canonical_end,
+                    hold_budget, hold_end, admit >= 0 ? admit_max : -1, user_anchor,
+                    user_anchors);
                 co_ok = ss.co_done;
                 ss.co_read.clear();
-                if (ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 && std::strcmp(r.finish, "cancel") != 0 &&
+                if (!engine.kvmem_enabled() && ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 &&
+                    std::strcmp(r.finish, "cancel") != 0 &&
                     pictures.at.empty() && prefix_at > 0 && prefix_at < n) {
                     (void) ss.kept.pin_auto_prefix(prefix_at);
                 }
@@ -4518,8 +5791,22 @@ int serve(Session& ss) {
             if (r.gave_way >= 0) {
                 const int64_t orig_unread =
                     std::max<int64_t>(resumed_yielded_unread, std::max<int64_t>(0, n - r.resume));
+#ifdef STRATA_KVMEM
+                if (engine.kvmem_enabled()) {
+                    // BYIELD can only target this BGEN's own slot.
+                    if (!read_in_slot) engine.move_memory_seq(0, gives_to + 1);
+                }
+                else
+#endif
                 engine.copy_seq(0, gives_to + 1);
                 slots[(size_t) gives_to] = Slot{};
+#ifdef STRATA_KVMEM
+                if (engine.kvmem_enabled()) {
+                    slots[size_t(gives_to)].managed_history = std::move(ss.managed_history);
+                    slots[size_t(gives_to)].held = slots[size_t(gives_to)].managed_history.tokens();
+                    ss.managed_history = {};
+                } else
+#endif
                 slots[(size_t) gives_to].held = ss.kept.seq();
                 slots[(size_t) gives_to].yielded_unread = orig_unread;
                 std::printf("YIELDED %d %lld\n", gives_to, (long long) r.gave_way);
@@ -4533,8 +5820,40 @@ int serve(Session& ss) {
             // --basinkv-pool-mib: other sequences the pool lost blocks of start again too (sequence 0 below)
             if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, true);
             seq0_lost = false;
+#ifdef STRATA_KVMEM
+            if (dynamic_cast<const strata::poly::LayerwiseAdmissionError*>(&e)) {
+                std::printf("ERR %s\n", e.what());
+                std::fflush(stdout);
+                continue;
+            }
+            if (engine.kvmem_enabled() && engine.memory().layerwise() && !engine.memory().stamp().valid) {
+                // A partially moved stripe is never an archive source. Resume
+                // only from the current owner's immutable state + KV pair.
+                const auto cp = ss.managed_history.latest();
+                ss.prev_query_tokens = 0;
+                if (cp && cp->layers && cp->identity.stamp.session==engine.memory().stamp().session &&
+                    cp->identity.stamp.frontier<=engine.memory().stamp().frontier) {
+                    try {
+                        engine.end_read();
+                        engine.memory().recover_checkpoint(*cp);
+                        ss.managed_history.truncate(int64_t(cp->identity.stamp.frontier));
+                        std::fprintf(stderr,"KVMEM_LAYER_RECOVER frontier=%llu\n",
+                            (unsigned long long)cp->identity.stamp.frontier);
+                        std::printf("ERR %s\n", e.what());
+                        std::fflush(stdout);
+                        continue;
+                    } catch (const std::exception& recovery) {
+                        if (is_fatal_gpu_exception(recovery)) exit_poly_fatal_gpu(recovery.what());
+                        std::fprintf(stderr,"KVMEM_LAYER_RECOVER reset=1 reason=%s\n",recovery.what());
+                    }
+                }
+            }
+#endif
             // the engine's state is unknown now: the conversation it was reading is lost
             ss.kept.drop();
+#ifdef STRATA_KVMEM
+            ss.managed_history.clear();
+#endif
             try { engine.end_read(); } catch (const std::exception& ce) {
                 if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
             }
@@ -4558,6 +5877,7 @@ int serve(Session& ss) {
             std::fprintf(stderr, "\n");
         // DONE <generated> <prompt> <prompt ms> <decode ms> <finish> <drafts accepted> <drafts offered> <reused>
         //      <experts from VRAM> <experts> <RAM blobs> <file blobs> <file MB> <prompt tokens read> <offloaded>
+        engine.elastic_info();
         const strata::poly::Stats& now = engine.stats();
         if (ss.trace_events) {
             char extra[256];
@@ -4568,23 +5888,65 @@ int serve(Session& ss) {
                           (long long) r.produced, r.decode_ms, r.finish ? r.finish : "");
             emit_ttrace_stats("request_done", unix_ms_now(), r.prompt_ms + r.decode_ms, now, before, extra);
         }
+#ifdef STRATA_KVMEM
+        if (engine.kvmem_enabled() && engine.memory_options().sessions > 1) {
+            std::vector<const strata::poly::KvmemHistory*> other_histories;
+            for (const auto& slot : slots) other_histories.push_back(&slot.managed_history);
+            ss.managed_sessions.metrics(engine.memory(), &ss.managed_history, other_histories, engine.logical_memory_payload_bytes());
+        }
+        if (engine.kvmem_enabled()) engine.memory().storage_metrics();
+#endif
         // the cache's share of the experts looked up while answering: a prompt batch's go through VRAM either way
         const long long hits = now.gpu_experts - before.gpu_experts;
         const long long misses = now.cpu_experts - before.cpu_experts;
-        std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld 0 0 0.0 %lld 0\n", (long long) r.produced, n,
+        std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld 0 0 0.0 %lld 0", (long long) r.produced, n,
                     r.prompt_ms, r.decode_ms, r.finish, (long long) r.guessed_right, (long long) r.guessed,
                     (long long) r.resume, hits, hits + misses, (long long) r.read);
+#ifdef STRATA_KVMEM
+        if (engine.kvmem_enabled()) std::printf(
+            " planned_cached_tokens=%lld actual_cached_tokens=%lld cache_source=%s cache_semantics_revision=2 restore_path=%s"
+            " prefill_compute_ms=%.1f kvmem_ms=%.1f kvmem_restore_ms=%.1f kvmem_paging_ms=%.1f kvmem_checkpoint_ms=%.1f kvmem_recall_ms=%.1f",
+            (long long) r.planned_cache, (long long) r.resume, r.cache_source, Session::restore_path(r.cache_source),
+            r.prefill_compute_ms, r.kvmem_ms, r.kvmem_restore_ms, r.kvmem_paging_ms, r.kvmem_checkpoint_ms, r.kvmem_recall_ms);
+#endif
+        std::putchar('\n');
         std::fflush(stdout);
         engine.trim();
         ss.kept.release();
+#ifdef STRATA_KVMEM
+        // YIELDED already transferred this exact prefix and its owner. Do
+        // not overwrite the parked slot with an empty admission a second time.
+        if (engine.kvmem_enabled() && admit >= 0 && r.gave_way >= 0) {
+            std::printf("BADM %d 0\n", admit);
+            std::fflush(stdout);
+            if (read_in_slot) engine.bind(0);
+        } else
+#endif
         if (admit >= 0) {
             Slot& sl = slots[(size_t) admit];
             bool goes_on = std::strcmp(r.finish, "length") == 0 && first >= 0 && admit_max > 1 &&
                                  n + 2 <= engine.max_context();
             sl = Slot{};
             try {
-                if (!ahead) engine.copy_seq(0, admit + 1);   // (one read ahead is in its slot's sequence already)
-                sl.held = ahead ? ids : ss.kept.seq();
+#ifdef STRATA_KVMEM
+                if(engine.kvmem_enabled()) {
+                    if (!read_in_slot) engine.move_memory_seq(0,admit+1);
+                    else if (!inkling_slots && direct_slots && goes_on) {
+                        // A long prefill can map an entire window. Decode needs
+                        // only the selected rows and the pending output. VMM can
+                        // grow again on demand, including transfer scratch.
+                        const auto end = engine.memory().visible_tokens() + admit_max - 1;
+                        if (engine.trim_kv(end)) engine.mind_vram();
+                    }
+                    sl.managed_history=std::move(ss.managed_history);
+                    sl.held=engine.memory_options().history_reuse?sl.managed_history.tokens():ids;
+                    ss.managed_history={};
+                } else
+#endif
+                {
+                    if (!ahead) engine.copy_seq(0,admit+1);
+                    sl.held=ahead ? ids : ss.kept.seq();
+                }
             } catch (const std::exception& e) {
                 if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
                 if (paged_error(e)) {
@@ -4607,6 +5969,7 @@ int serve(Session& ss) {
                 sl.produced = 1;
                 sl.max_new = admit_max;
                 sl.drafts_off = sl.drafts_acc = 0;
+                sl.hold = strata::core::slot_hold_from(hold_budget, hold_end, first != hold_end);
                 sl.s = s;
                 if (s.seed != 0) sl.rng.seed(s.seed + 1);
                 sl.t0 = Clock::now();
@@ -4615,6 +5978,7 @@ int serve(Session& ss) {
             std::fflush(stdout);
             admit = -1;
             drain_bstop_active();   // a BSTOP that came while it was admitted stops it now (or is dropped)
+            if (read_in_slot) engine.bind(0);
         }
         // The BCO prompts read with this one: their last tokens in one step, so that each slot holds its whole prompt
         // and the logits of its first token (Slot::first).  Each on its own in its BGEN took 14 ms of Qwen3.6 at
@@ -4894,6 +6258,32 @@ void usage() {
     std::fprintf(stderr, "Metal defaults: optimized expert overlap and compact MMQ (disable: --no-metal-optimize), "
                          "--metal-memory legacy|balanced (default balanced)\n");
 #endif
+#ifdef STRATA_KVMEM
+    std::fprintf(stderr,
+        "KVMem (opt-in, qwen35moe/qwen4exp/gemma4/inkling2, single CUDA/HIP GPU, F16/Q8/FP8/INT8 KV, native batch 1..8):\n"
+        "  --kvmem-budget B --kvmem-gen-reserve R --kvmem-host-mib H\n"
+        "  --kvmem-recall-strategy legacy|layerwise (default legacy)\n"
+        "  Layerwise: single CUDA qwen4exp, text, F16/Q8_0, RAM, --window 1 --no-draft, R >= 3 pages\n"
+        "  --kvmem-layerwise-{activation-ram,staging,metadata,activation-metadata}-mib N\n"
+        "  --kvmem-layerwise-sample-thinking / --no-kvmem-layerwise-sample-thinking (default on)\n"
+        "  --kvmem-sink-tokens N|auto --kvmem-recent-tokens N|auto (0/auto/omitted = auto: 1%% B in [1024,2048], <= B/4, >= 1 block; positive N rounds up to --kvmem-block-tokens)\n"
+        "  --kvmem-block-tokens 32|64 (default 32; fixed at startup)\n"
+        "  --kvmem-query-begin N --kvmem-query-end N (raw token prompt span)\n"
+        "  --kvmem-query-max-tokens N --kvmem-query-replay-max-tokens N (bounded Query/replay)\n"
+        "  --kvmem-query-scorer page-softmax|meanq-cosine --kvmem-graph-alpha X\n"
+        "  --kvmem-score-agg mean|max --kvmem-lrfu\n"
+        "  --kvmem-lrfu-lambda X --kvmem-lrfu-top-frac X\n"
+        "  --kvmem-sample-thinking / --no-kvmem-sample-thinking (sample attention feedback inside <think>; default on)\n"
+        "  --kvmem-verify-transfers (native byte checks and diagnostics)\n"
+        "  --kvmem-plan-budget (load once, quote the largest KVMem budget for this card, then exit; no server)\n"
+        "  --kvmem-history-reuse (opt-in current conversation prefix and state reuse)\n"
+        "  --kvmem-mtp (opt-in drafting; Inkling DSpark requires --draft-model; --window 2..4, no --no-draft)\n"
+        "  --batch N (single-GPU native slots; solo execution can resume MTP)\n"
+        "  --batch-mtp (opt in to one draft per active Qwen4 CUDA slot, 2..8 slots, Q8_0 KV)\n"
+        "  --kvmem-disk-path DIR --kvmem-disk-mib N (optional process-local SSD backing)\n"
+        "  --kvmem-sessions N (1..16 retained histories including the GPU owner; requires reuse for N>1)\n"
+        "  KVMem without MTP requires --window 1 --no-draft --lookup 0.\n");
+#endif
     std::fprintf(stderr,
                  "usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])\n"
                  "  --shard PATH           further GGUF file of the model, repeatable: a renamed or\n"
@@ -4925,6 +6315,10 @@ void usage() {
                  "  --expert-profile FILE  expert use counts: read to choose the cached experts, written back on\n"
                  "                         exit and by --serve after an answer, every 10 s at most\n"
                  "  --no-gpu-experts       keep every routed expert on the CPU\n"
+                 "  --elastic-experts      lend idle prompt workspace to experts during solo Qwen35 MoE decode\n"
+                 "  --elastic-experts-headroom  opt in to bounded Windows steady-decode VRAM borrowing (implies elastic)\n"
+                 "  --elastic-headroom-mib N    DXGI budget excess ceiling (default 128, range 0..1024, or auto)\n"
+                 "  --elastic-physical-reserve-mib N  NVML free-memory floor (default 512, range 256..4096)\n"
                  "  --any-node             on a PC with several NUMA nodes, let the CPU threads run on any of them\n"
                  "                         (default: on the node whose memory holds most of the experts)\n"
                  "  --pin-workers MODE     Linux: keep each CPU thread on one CPU.  auto: one thread a performance\n"
@@ -5342,6 +6736,54 @@ static bool poly_load_control_vectors(const Options& o, std::string& err) {
 
 int main(int argc, char** argv) {
     std::set_terminate(on_terminate);
+#ifdef STRATA_KVMEM
+    if (argc == 2 && std::string(argv[1]) == "--kvmem-capabilities") {
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+        constexpr bool inkling2 = true, inkling2_fp8 = true, inkling2_dspark = true,
+                       inkling2_multi_session = true, inkling2_dspark_batch = true, inkling2_q8 = true,
+                       inkling2_vision = true;
+#elif defined(_WIN32) && defined(STRATA_USE_HIP)
+        constexpr bool inkling2 = true, inkling2_fp8 = false, inkling2_dspark = true,
+                       inkling2_multi_session = false, inkling2_dspark_batch = false, inkling2_q8 = true,
+                       inkling2_vision = true;
+#elif defined(STRATA_USE_HIP)
+        // The Inkling 2 KVMem path is open on HIP with FP16/Q8_0 KV and the dSpark draft (measured on gfx1100);
+        // what has not been qualified here stays off, so the console does not launch it.
+        constexpr bool inkling2 = true, inkling2_fp8 = false, inkling2_dspark = true,
+                       inkling2_multi_session = false, inkling2_dspark_batch = false, inkling2_q8 = true,
+                       inkling2_vision = false;
+#else
+        constexpr bool inkling2 = false, inkling2_fp8 = false, inkling2_dspark = false,
+                       inkling2_multi_session = false, inkling2_dspark_batch = false, inkling2_q8 = false,
+                       inkling2_vision = false;
+#endif
+        constexpr bool qwen4 = true;
+        std::string capabilities = kvmem::launch_capabilities("polystrata", inkling2, inkling2_fp8, inkling2_dspark,
+                                                             inkling2_multi_session, inkling2_dspark_batch, inkling2_q8,
+                                                             inkling2_vision, qwen4);
+        // The console reads this to know that --kvmem-plan-budget exists and quotes the same fields,
+        // and that external homogeneous MTP GGUFs can override embedded MTP heads.
+        capabilities.insert(capabilities.size() - 1,
+            ",\"budget_planning_version\":1,\"external_mtp_gguf\":true,\"qwen4_dmtp\":true,\"qwen4_dmtp_max_drafts\":7");
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        capabilities.insert(capabilities.size() - 1, R"(,"qwen4_batch_mtp":true)");
+        const kvmem::LayerwiseOptions limits;
+        capabilities.insert(capabilities.size() - 1,
+            R"(,"recall_strategy_revision":1,"recall_strategies":{"legacy":{"available":true},)"
+            R"("layerwise":{"available":true,"current_layer_q":true,"query_replay":false,"position_policy":"original",)"
+            R"("model_architectures":["qwen4exp"],"max_devices":1,"max_concurrency":1,"minimum_reserve_blocks":3,)"
+            R"("parallel_modes":["single"],"kv_formats":["f16","q8_0"],"vision_residency":[],)"
+            R"("speculative":{"none":{"available":true}},"sample_thinking_default":true,"default_resources":{)"
+            R"("activation_ram_bytes":)" + std::to_string(limits.activation_ram_bytes) +
+            R"(,"activation_disk_bytes":)" + std::to_string(limits.activation_disk_bytes) +
+            R"(,"staging_bytes":)" + std::to_string(limits.staging_bytes) +
+            R"(,"metadata_bytes":)" + std::to_string(limits.metadata_bytes) +
+            R"(,"activation_metadata_bytes":)" + std::to_string(limits.activation_metadata_bytes) + "}}}");
+#endif
+        std::puts(capabilities.c_str());
+        return 0;
+    }
+#endif
     no_power_throttling();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     // The cached experts' warp kernel and 32 of them a launch (native_mmvq_slots_wide()), the HIP build's default,
@@ -5369,6 +6811,7 @@ int main(int argc, char** argv) {
     CacheFlags cache;
     Sampling s;
     bool want_serve = false;
+    bool plan_budget = false;   // --kvmem-plan-budget (KVMem builds only)
     long long max_new = 32;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool stagger = false;   // --check-stagger
@@ -5461,6 +6904,86 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         bool cli_handled = true;
+#ifdef STRATA_KVMEM
+        const auto integer = [&](uint64_t limit) {
+            const char* text = val();
+            char* end = nullptr;
+            errno = 0;
+            const auto number = std::strtoull(text, &end, 10);
+            if (*text == '-' || end == text || *end || errno == ERANGE || number > limit ||
+                (a=="--kvmem-cache-min-tokens" && std::strspn(text,"0123456789")!=std::strlen(text))) {
+                std::fprintf(stderr, "strata-poly: invalid integer for %s\n", a.c_str());
+                std::exit(2);
+            }
+            return uint64_t(number);
+        };
+        const auto keep_tokens = [&](uint64_t limit) {
+            const char* text = val();
+            if (std::string(text) == "auto") return uint32_t(0);
+            char* end = nullptr;
+            errno = 0;
+            const auto number = std::strtoull(text, &end, 10);
+            if (*text == '-' || end == text || *end || errno == ERANGE || number > limit) {
+                std::fprintf(stderr, "strata-poly: invalid integer or 'auto' for %s\n", a.c_str());
+                std::exit(2);
+            }
+            return uint32_t(number);
+        };
+        bool kvmem_opt = true;
+        if (a == "--kvmem-plan-budget") plan_budget = true;
+        else if (a == "--kvmem-recall-strategy") {
+            try { o.memory.strategy = kvmem::parse_recall_strategy(val()); }
+            catch (const std::exception& e) { std::fprintf(stderr, "strata-poly: %s\n", e.what()); return 2; }
+        }
+        else if (a == "--kvmem-layerwise-activation-ram-mib") o.memory.layer_limits.activation_ram_bytes = integer(INT32_MAX) << 20;
+        else if (a == "--kvmem-layerwise-activation-disk-mib") o.memory.layer_limits.activation_disk_bytes = integer(INT32_MAX) << 20;
+        else if (a == "--kvmem-layerwise-staging-mib") o.memory.layer_limits.staging_bytes = integer(INT32_MAX) << 20;
+        else if (a == "--kvmem-layerwise-metadata-mib") o.memory.layer_limits.metadata_bytes = integer(INT32_MAX) << 20;
+        else if (a == "--kvmem-layerwise-activation-metadata-mib") o.memory.layer_limits.activation_metadata_bytes = integer(INT32_MAX) << 20;
+        else if (a == "--kvmem-layerwise-sample-thinking") o.memory.sample_thinking = true;
+        else if (a == "--no-kvmem-layerwise-sample-thinking") o.memory.sample_thinking = false;
+        else if (a == "--kvmem-block-tokens") o.memory.block_tokens = uint32_t(integer(64));
+        else if (a == "--kvmem-budget") o.memory.budget = uint32_t(integer(INT32_MAX));
+        else if (a == "--kvmem-gen-reserve") o.memory.reserve = uint32_t(integer(INT32_MAX));
+        else if (a == "--kvmem-history-reuse") o.memory.history_reuse = true;
+        else if (a == "--kvmem-mtp") o.memory.mtp = true;
+        else if (a == "--kvmem-disk-path") o.memory.disk_path = val();
+        else if (a == "--kvmem-disk-mib") o.memory.disk_mib = integer(uint64_t(1) << 24);
+        else if (a == "--kvmem-sessions") o.memory.sessions = uint32_t(integer(16));
+        else if (a == "--kvmem-cache-min-tokens") o.memory.cache_min_tokens = uint32_t(integer(INT32_MAX));
+        else if (a == "--kvmem-host-mib") o.memory.host_mib = integer(uint64_t(1) << 24);
+        else if (a == "--kvmem-sink-tokens") o.memory.sink = keep_tokens(INT32_MAX);
+        else if (a == "--kvmem-recent-tokens") o.memory.recent = keep_tokens(INT32_MAX);
+        else if (a == "--kvmem-query-begin") o.memory.query_begin = int64_t(integer(INT32_MAX));
+        else if (a == "--kvmem-query-end") o.memory.query_end = int64_t(integer(INT32_MAX));
+        else if (a == "--kvmem-verify-transfers") o.memory.verify = true;
+        else if (a == "--kvmem-query-max-tokens") o.memory.query_max_tokens = uint32_t(integer(8192));
+        else if (a == "--kvmem-query-replay-max-tokens") o.memory.replay_max_tokens = uint32_t(integer(65536));
+        else if (a == "--kvmem-query-scorer") {
+            try { o.memory.scorer = kvmem::parse_query_scorer(val()); }
+            catch (const std::exception& e) { std::fprintf(stderr, "strata-poly: %s\n", e.what()); return 2; }
+        }
+        else if (a == "--kvmem-graph-alpha") {
+            try { o.memory.graph_alpha = kvmem::parse_graph_alpha(val()); }
+            catch (const std::exception& e) { std::fprintf(stderr, "strata-poly: %s\n", e.what()); return 2; }
+        }
+        else if (a == "--no-kvmem-lrfu") o.memory.lrfu = false;
+        else if (a == "--kvmem-lrfu") o.memory.lrfu = true;
+        else if (a == "--no-kvmem-sample-thinking") o.memory.sample_thinking = false;
+        else if (a == "--kvmem-sample-thinking") o.memory.sample_thinking = true;
+        else if (a == "--kvmem-lrfu-lambda") o.memory.lrfu_lambda = std::strtod(val(), nullptr);
+        else if (a == "--kvmem-lrfu-top-frac") o.memory.lrfu_top_fraction = std::strtod(val(), nullptr);
+        else if (a == "--kvmem-score-agg") {
+            const std::string aggregation = val();
+            if (aggregation != "mean" && aggregation != "max") {
+                std::fprintf(stderr, "strata-poly: --kvmem-score-agg requires mean or max\n");
+                return 2;
+            }
+            o.memory.aggregation = aggregation == "max" ? kvmem::GqaScoreAggregation::Max : kvmem::GqaScoreAggregation::Mean;
+        }
+        else kvmem_opt = false;
+        if (kvmem_opt) continue;
+#endif
         if (a == "--model") o.model = val();
         else if (a == "--shard") o.shards.push_back(val());
         else if (a == "--control-vector") o.cvec_files.push_back({val(), 1.0f});
@@ -5530,6 +7053,23 @@ int main(int argc, char** argv) {
         }
         else if (a == "--shared-prefix-dir") cache.shared_prefix_dir = val();
         else if (a == "--no-gpu-experts") o.gpu_experts = false;
+        else if (a == "--elastic-experts") o.elastic_experts = true;
+        else if (a == "--elastic-experts-headroom") o.elastic_experts = o.elastic_experts_headroom = true;
+        else if (a == "--elastic-headroom-mib") {
+            const char* raw = val();
+            if (std::string(raw) == "auto") {
+                o.elastic_headroom_mib = strata::poly::kElasticHeadroomAuto;
+            } else {
+                char* end = nullptr;
+                const long parsed = std::strtol(raw, &end, 10);
+                if (end == raw || *end != '\0' || parsed < 0 || parsed > 1024) {
+                    std::fprintf(stderr, "strata-poly: --elastic-headroom-mib %s: expected 0..1024 or auto\n", raw);
+                    return 2;
+                }
+                o.elastic_headroom_mib = (int) parsed;
+            }
+        }
+        else if (a == "--elastic-physical-reserve-mib") o.elastic_physical_reserve_mib = std::stoi(val());
         else if (a == "--any-node") o.stay_near = false;
         else if (a == "--pin-workers") o.pin_workers = val();
         else if (a == "--lock-experts") o.lock_experts = true;
@@ -5927,14 +7467,14 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (o.model.empty() || (!want_serve && ids.empty()) || max_new < 1) {
+    if (o.model.empty() || (!want_serve && ids.empty() && !plan_budget) || max_new < 1) {
         if (argc <= 1) {
             usage();
             return 2;
         }
         if (o.model.empty()) {
             std::fprintf(stderr, "strata-poly: missing --model FILE.gguf (run with --help for usage)\n");
-        } else if (!want_serve && ids.empty()) {
+        } else if (!want_serve && ids.empty() && !plan_budget) {
             std::fprintf(stderr, "strata-poly: pass --serve or --tokens ID,ID,... (run with --help for usage)\n");
         } else {
             std::fprintf(stderr, "strata-poly: --max-new must be at least 1\n");
@@ -6015,6 +7555,10 @@ int main(int argc, char** argv) {
             o.kv_resident = kBlockRing + 4 * (o.kv_block_cache + o.kv_block_bypass);
         }
     }
+#ifdef STRATA_KVMEM
+    // The planner quotes a fully backed window beside the loaded experts.
+    if (plan_budget) o.kv_grow = false;
+#endif
     if (!o.kv_grow && o.kv_resident > 0) {
         std::fprintf(stderr, "strata-poly: --kv-whole takes precedence over --kv-resident (caches fully resident in VRAM)\n");
         o.kv_resident = 0;
@@ -6063,6 +7607,31 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+#ifdef STRATA_KVMEM
+    bool scorer_explicit=false,agg_explicit=false,lrfu_explicit=false,alpha_explicit=false;
+    bool legacy_only=false, layer_only=false;
+    for (int i=1;i<argc;++i) {
+        const std::string a=argv[i];
+        scorer_explicit|=a=="--kvmem-query-scorer";
+        agg_explicit|=a=="--kvmem-score-agg";
+        lrfu_explicit|=a=="--kvmem-lrfu" || a=="--no-kvmem-lrfu";
+        alpha_explicit|=a=="--kvmem-graph-alpha";
+        legacy_only |= a=="--kvmem-query-max-tokens" || a=="--kvmem-query-replay-max-tokens" ||
+                       a=="--kvmem-sample-thinking" || a=="--no-kvmem-sample-thinking" ||
+                       a=="--kvmem-lrfu-lambda" || a=="--kvmem-lrfu-top-frac";
+        layer_only |= a.rfind("--kvmem-layerwise-",0)==0 || a=="--no-kvmem-layerwise-sample-thinking";
+    }
+    if (o.memory.layerwise() ? (legacy_only || scorer_explicit || agg_explicit || lrfu_explicit || alpha_explicit)
+                             : layer_only) {
+        std::fprintf(stderr, "strata-poly: options do not match --kvmem-recall-strategy\n");
+        return 2;
+    }
+    if (o.memory.scorer==kvmem::QueryScorer::MeanQCosine) {
+        if (!agg_explicit) o.memory.aggregation=kvmem::GqaScoreAggregation::Max;
+        if (!lrfu_explicit) o.memory.lrfu=true;
+        if (!alpha_explicit) o.memory.graph_alpha=0;
+    }
+#endif
     std::unique_ptr<Engine> loaded;
     try {
         check_options_abi(o, "main");
@@ -6072,10 +7641,46 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: control vector: %s\n", cvec_err.c_str());
             return 2;
         }
-
+#ifdef STRATA_KVMEM
+        if (o.memory.budget) {
+            if (o.batch_mtp && !o.memory.mtp)
+                throw std::runtime_error("KVMem --batch-mtp requires --kvmem-mtp");
+            if (lookup != 0 || o.dump)
+                throw std::runtime_error("KVMem rejects lookup and layer dumps");
+            if (o.kv_block_cache > 0 || o.kv_stage_above > 0)
+                throw std::runtime_error("KVMem rejects --kv-block-cache");
+            cache.o.checkpoints = cache.o.park_slots = 0;
+            cache.o.park_mib = 0;
+            cache.o.auto_prefix_mib = 0;
+        }
+#endif
         const Clock::time_point t0 = Clock::now();
         loaded = Engine::open(o);
         Engine& engine = *loaded;
+#ifdef STRATA_KVMEM
+        if (o.memory.budget && o.batch_mtp && !engine.steps_guesses())
+            throw std::runtime_error("KVMem --batch-mtp: no compatible draft block or step snapshots");
+        if (o.memory.budget) {
+            const auto& m = engine.memory_options();
+            if (m.layerwise()) {
+                const auto& limits = m.layer_limits;
+                std::fprintf(stderr,"INFO backend=polystrata recall_strategy=layerwise current_layer_q=1 query_replay=0 "
+                    "position_policy=original sample_thinking=%d max_evaluation_tokens=%u activation_ram_bytes=%llu "
+                    "activation_disk_bytes=0 staging_bytes=%llu metadata_bytes=%llu activation_metadata_bytes=%llu\n",
+                    int(m.sample_thinking),std::min(uint32_t(engine.max_rows()),m.reserve-m.block_tokens),
+                    (unsigned long long)limits.activation_ram_bytes,(unsigned long long)limits.staging_bytes,
+                    (unsigned long long)limits.metadata_bytes,(unsigned long long)limits.activation_metadata_bytes);
+            } else {
+                std::fprintf(stderr,"KVMEM_SCORING scorer=%s agg=%s lrfu=%d lambda=%.17g top_frac=%.17g graph_alpha=%.17g sample_thinking=%d\n",
+                m.scorer==kvmem::QueryScorer::PageSoftmax?"page-softmax":"meanq-cosine",
+                m.aggregation==kvmem::GqaScoreAggregation::Mean?"mean":"max",
+                int(m.lrfu),m.lrfu_lambda,m.lrfu_top_fraction,m.graph_alpha,int(m.sample_thinking));
+                std::fprintf(stderr,"KVMEM_LIMITS query_max_tokens=%u query_replay_max_tokens=%u\n",m.query_max_tokens,m.replay_max_tokens);
+            }
+            std::fprintf(stderr,"KVMEM_KEEP sink_tokens=%u recent_tokens=%u sink_source=%s recent_source=%s\n",
+                m.sink,m.recent,kvmem::keep_source_name(m.sink_source),kvmem::keep_source_name(m.recent_source));
+        }
+#endif
         std::fprintf(stderr, "strata-poly: loaded in %.1f s; %d of %d routed experts in VRAM (%.1f GiB), %d CPU threads\n",
                      ms_since(t0) / 1000.0, engine.cached_experts(), engine.total_experts(), engine.cached_gib(),
                      engine.threads());
@@ -6162,12 +7767,29 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: the experts' pages are on several NUMA nodes, %.0f%% on the fullest; "
                                  "the CPU reads the ones far from it more slowly\n", 100.0 * engine.numa_share());
         }
-        if (eos.empty())
+        if (eos.empty()) {
             for (const char* key : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id",
                                     "tokenizer.ggml.eom_token_id"}) {
                 const int64_t id = engine.meta_u(key, -1);
                 if (id >= 0 && std::find(eos.begin(), eos.end(), (int32_t) id) == eos.end()) eos.push_back((int32_t) id);
             }
+            // Match serve/server.py ChatML defaults so <|endoftext|> stops on the engine
+            // before being fed into live KVMem history, enabling zero-re-prefill #1053 retry.
+            const int32_t im_end = engine.token_id("<|im_end|>");
+            const int32_t eot = engine.token_id("<|endoftext|>");
+            const bool has_im_end = im_end >= 0 && std::find(eos.begin(), eos.end(), im_end) != eos.end();
+            const bool has_eot = eot >= 0 && std::find(eos.begin(), eos.end(), eot) != eos.end();
+            if (im_end >= 0 && eot >= 0 && (has_im_end || has_eot)) {
+                if (!has_im_end) eos.push_back(im_end);
+                if (!has_eot) eos.push_back(eot);
+            }
+        }
+        if (!eos.empty()) {
+            std::fprintf(stderr, "strata-poly: eos_ids=");
+            for (size_t i = 0; i < eos.size(); ++i)
+                std::fprintf(stderr, "%s%d", i ? "," : "", eos[i]);
+            std::fprintf(stderr, "\n");
+        }
         // A fixed 8 GiB on a PC whose RAM the model's file already fills pushed that file out of the file cache.
         // Sized as Strata's engine sizes it (#3493); admit() still keeps min_free_mib free at every park.
         if (cache.park_auto && want_serve && cache.o.checkpoints > 0 && cache.o.park_slots > 0) {
@@ -6205,6 +7827,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: AIMD burst lookup window enabled (max_burst=%d)\n",
                          std::min(64, engine.max_burst_window()));
         int rc = 0;
+#ifdef STRATA_KVMEM
+        if (plan_budget) {
+            rc = plan_kvmem_budget(engine, o);
+        } else
+#endif
         if (want_serve) {
             rc = serve(ss);
         } else if ((long long) ids.size() + max_new > engine.max_context()) {

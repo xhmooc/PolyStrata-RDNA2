@@ -365,6 +365,14 @@ def adopt_user_defaults() -> bool:
                                                     ctypes.byref(token)):
             return False
         try:
+            # Only elevated (Administrator) tokens need their default owner/DACL reset;
+            # non-elevated and AppContainer/restricted tokens already own their files and
+            # replacing their default DACL can strip container SIDs and break CreatePipe.
+            elevation = wintypes.DWORD(0)
+            needed = wintypes.DWORD(0)
+            if (not _advapi.GetTokenInformation(token, 20, ctypes.byref(elevation), ctypes.sizeof(elevation),
+                                                ctypes.byref(needed)) or not elevation.value):
+                return False
             class _Owner(ctypes.Structure):
                 _fields_ = [("owner", ctypes.c_void_p)]
 

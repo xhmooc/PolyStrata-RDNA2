@@ -660,6 +660,11 @@ bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, in
                      int max_blocks, int idx_heads, int idx_dim, int idx_block,
                      int64_t pos, int rows, void* stream, const long long* at = nullptr);
 
+/// Segmented decode uses paired KV/RoPE positions at independent offsets.
+bool q4_qsa_topk_seg_v2(const float* score, int score_stride, int32_t* sel_ids, int sel_cap,
+                        int32_t* sel_count, int top_blocks, int idx_block, const long long* at,
+                        int rows, void* stream);
+
 /// Opt-in QSA top-k selector: partitioned 4096-block prompt top-k (rows > 16), sm_90+ 8-CTA cluster decode top-k,
 /// and sm_89 1024-thread per-warp histogram register/wide decode top-k. Returns true if launched, false to fall back.
 bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
@@ -721,7 +726,7 @@ void q4_seg_attn_warmup(int dev);
 /// Single-launch multi-sequence QSA indexer raw ring write & block-mean pool across up to kQsaSegMaxRows rows.
 void q4_idx_store_pool_seg(const float* idx_kraw, const float* w_k_norm, const QsaSegSlot* d_slots,
                            QsaSegRowMap row_map, const long long* at, int idx_dim, int idx_block, int n_rot,
-                           float theta_scale, int sections, int rows, float eps, void* stream);
+                           float theta_scale, int sections, int rows, float eps, void* stream, bool clear_partial = false);
 
 /// Single-launch multi-sequence K+V scatter store covering ALL 4 KV formats (fp16, q8_0, nvfp4, q4_0+q8_shadow)
 /// across up to kQsaSegMaxRows rows, reading each row's destination position from `at[2 * r]`.

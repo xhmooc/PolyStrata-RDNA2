@@ -716,6 +716,7 @@ poly_moe_group_kernel(const int32_t* ids_, int count, int n_used, PolyMoeGroups*
     pdl_wait();
     const int32_t* STRATA_PDL_RESTRICT ids = ids_;
     PolyMoeGroups* __restrict__ out = out_;
+    static_assert(NTH == 64 || NTH == 128);
     __shared__ int32_t se[NTH];
     __shared__ uint32_t s_mask[NTH / 32];
     __shared__ uint8_t s_grp[NTH];
@@ -746,21 +747,15 @@ poly_moe_group_kernel(const int32_t* ids_, int count, int n_used, PolyMoeGroups*
     if (lane == 0) s_mask[warp] = wm;
     __syncthreads();
 
-    const uint64_t m_lo = static_cast<uint64_t>(s_mask[0]) | (static_cast<uint64_t>(s_mask[1]) << 32);
-    const uint64_t m_hi = (NTH > 64) ? (static_cast<uint64_t>(s_mask[2]) | (static_cast<uint64_t>(s_mask[3]) << 32)) : 0ULL;
-    const int ng_lo = __popcll(m_lo);
-    const int ng = ng_lo + ((NTH > 64) ? __popcll(m_hi) : 0);
+    int ng = 0, g = __popc(wm & ((1u << lane) - 1u));
+#pragma unroll
+    for (int w = 0; w < NTH / 32; ++w) {
+        const int leaders = __popc(s_mask[w]);
+        if (w < warp) g += leaders;
+        ng += leaders;
+    }
     if (tid == 0) out->n_groups = ng;
     if (is_lead) {
-        int g = 0;
-        if (tid < 64) {
-            const uint64_t below = tid == 0 ? 0ULL : ((1ULL << tid) - 1ULL);
-            g = __popcll(m_lo & below);
-        } else {
-            const int hi_bit = tid - 64;
-            const uint64_t below = hi_bit == 0 ? 0ULL : ((1ULL << hi_bit) - 1ULL);
-            g = ng_lo + __popcll(m_hi & below);
-        }
         s_grp[tid] = static_cast<uint8_t>(g);
         int cnt = 1;
         for (int k = tid + 1; k < count; ++k) {

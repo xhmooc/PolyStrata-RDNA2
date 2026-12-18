@@ -186,6 +186,9 @@ struct InkClips {
     long long pos = 0;
     const long long* at = nullptr;
     int rows = 0;
+    // Managed coordinates keep clipping at the logical position while storing into a compact full cache.
+    bool managed_positions = false;
+    long long cache_pos = 0;
     /// With a job's cache (fp16, heads * dim a cell), its rows then stored at cells pos + row (at[0] + row with at),
     /// modulo ring where ring > 0, as store_f16(), store_f16_at() and ink_store_ring() store them.
     uint16_t* cache[4] = {};
@@ -278,6 +281,8 @@ struct InkQkv {
     int64_t pos = 0;
     float qk_thr = 0.f, rel_thr = 0.f, alpha = 0.f, floor = 1.f, eps = 0.f;
     int n_head = 0, n_kv = 0, dim = 0, n_rel = 0, taps = 0, ring = 0;
+    bool managed_positions = false;
+    long long cache_pos = 0;
     bool kv8 = false;   ///< the caches are FP8 (InkAttn::kv8)
     bool kvq8 = false;  ///< the caches are Q8_0 (InkAttn::kvq8)
     bool kvq4 = false;  ///< the caches are Q4_0 (InkAttn::kvq4)
@@ -323,6 +328,9 @@ struct InkAttn {
     int room = 0;
     int rows = 0, n_head = 0, n_kv = 0, dim = 0, n_rel = 0, extent = 0, window = 0, ring = 0;
     float scale = 1.f;
+    // Full attention only: each compact page retains its original token start.
+    const int64_t* page_starts = nullptr;
+    int page_tokens = 0;
     /// the caches are FP8 E4M3: a row the n_kv heads' dim codes, then a float scale a head (its largest magnitude
     /// over 448), ink_kv8_row() bytes; else fp16, n_kv * dim halves a row
     bool kv8 = false;

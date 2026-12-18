@@ -39,6 +39,7 @@
 #include "nvfp4_x2.hpp"
 #endif
 
+#include "strata/kernels/cuda_tc.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #if defined(GGML_USE_HIP) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
 #include "strata/kernels/gfx_arch.hpp"
@@ -145,6 +146,7 @@ bool hip_grouped(bool gfx12) {
 
 struct Card {
     int major = 0;
+    bool has_tc = false;
     size_t shared = 0;
 };
 
@@ -159,6 +161,7 @@ Card card() {
 #ifndef STRATA_MMQ_OWN_HIP
         if (cudaDeviceGetAttribute(&v, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) c.major = v;
         if (cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess) c.shared = (size_t) v;
+        c.has_tc = kernels::cuda_device_has_tensor_cores(dev);
 #else
         // an AMD card with the matrix cores the kernel library's tiles are built for, where they are on
         // (hip_grouped()): its LDS a block (major stays 0)
@@ -192,7 +195,7 @@ bool grouped(int t, int64_t rows, int64_t cols) {
     return !blas_only() && c.shared > 0 && dequantized(t) && rows % kTileRows == 0 && whole_tiles(t, cols) &&
            tile_bytes(t, cols) <= c.shared;
 #else
-    return !blas_only() && c.major >= 7 && dequantized(t) && rows % kTileRows == 0 && whole_tiles(t, cols) &&
+    return !blas_only() && c.has_tc && dequantized(t) && rows % kTileRows == 0 && whole_tiles(t, cols) &&
            tile_bytes(t, cols) <= c.shared;
 #endif
 }

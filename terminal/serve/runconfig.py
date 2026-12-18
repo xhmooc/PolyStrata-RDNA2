@@ -39,7 +39,7 @@ EDITABLE = [
     ("fit_max_tokens", "bool", "Shorten a max_tokens that does not fit the context (on by default); off: answer 400 like llama.cpp"),
     ("drop_oldest", "bool", "Leave out a conversation's oldest turns when it no longer fits the context, instead of "
                             "answering 400 (the system prompt and last turn stay)"),
-    ("truncate_middle", "bool", "Trim the middle of an oversized text prompt, keeping its beginning and ending"),
+    ("truncate_middle", "bool", "Trim the middle of an oversized text prompt, keeping its beginning and ending (unavailable with KVMem)"),
     ("preserve_thinking", "bool", "Keep the thinking of earlier turns in the prompt (templates that support it: "
                                   "Qwen3.6, Ornith, Tiel Coder)"),
     ("anthropic_thinking", ("enum", ["model", "on_request"]),
@@ -187,6 +187,12 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
         else:
             new[key] = v
         changed.append(key)
+    if new.get("truncate_middle") is True:
+        from serve import kvmem
+        from serve.server import split_joined_args
+        effective = dict(new)  # validate the startup interpretation without rewriting the stored args
+        split_joined_args(effective)
+        kvmem.check_truncate_middle(True, args=effective.get("args"))
     return new, changed
 
 

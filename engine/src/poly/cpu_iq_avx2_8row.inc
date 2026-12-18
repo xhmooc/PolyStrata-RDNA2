@@ -84,12 +84,13 @@ static_assert(kEvenSigns.v[0] == 0x0101010101010101ull && kEvenSigns.v[1] == 0xF
               "kEvenSigns parity table mismatch");
 
 inline float hsum8(__m256 v) noexcept {
-    const __m128 lo = _mm256_castps256_ps128(v);
-    const __m128 hi = _mm256_extractf128_ps(v, 1);
-    __m128 s = _mm_add_ps(lo, hi);
-    s = _mm_hadd_ps(s, s);
-    s = _mm_hadd_ps(s, s);
-    return _mm_cvtss_f32(s);
+    // Match strata::quant::avx2::hsum_float_8 reduction order ((0+4)+(2+6)) + ((1+5)+(3+7))
+    // so IQ4_XS multi-row products stay bit-exact with single-row dot_iq4_xs_q8_K_opt.
+    __m128 res = _mm256_extractf128_ps(v, 1);
+    res = _mm_add_ps(res, _mm256_castps256_ps128(v));
+    res = _mm_add_ps(res, _mm_movehl_ps(res, res));
+    res = _mm_add_ss(res, _mm_movehdup_ps(res));
+    return _mm_cvtss_f32(res);
 }
 
 inline __m256i iq_acc(__m256i acc, __m256i prod16, __m256i scale16) noexcept {

@@ -12,6 +12,7 @@
 #pragma once
 
 #include "engine.hpp"
+#include <array>
 #include "strata/poly/kernels.hpp"   // KvInt8: what cache_int8() hands the attention under --kv int8
 
 namespace strata::poly {
@@ -26,6 +27,15 @@ public:
     int64_t whole(int64_t at, int64_t m) const override;
 
 protected:
+#ifdef STRATA_KVMEM
+    void init_memory() override;
+    void clear_memory_capture() override;
+    void prepare_memory_capture(const int32_t*,int) override;
+    void memory_capture_call(int64_t,int) override;
+    void stage_memory_capture(int n) override;
+    void commit_memory_capture(int n) override;
+    void commit_memory_window(int n) override;
+#endif
     void load_geometry() override;
     void load_layer(int il) override;
     void begin_pass() override;
@@ -60,6 +70,7 @@ private:
 
     /// A layer's weights beside the ones every architecture has (Layer), and its caches.
     struct Block {
+        int memory_layer = -1;
         bool swa = false;   ///< attends a sliding window; its caches are rings
         int dim = 0, n_kv = 0, n_rot = 0;   ///< a head's width, the heads that have keys of their own
         float theta_scale = 0;
@@ -115,6 +126,28 @@ private:
     float softcap_ = 0;
     Dev freq_;         ///< the full layers' rotary frequency factors
     int chunk_ = 1;    ///< tokens the attention takes at a time
+
+    int n_attn_ = 0, n_kv_ = 0, head_dim_ = 0;
+#ifdef STRATA_KVMEM
+    float *memory_kpre_ = nullptr, *memory_qpre_ = nullptr;
+    float *memory_ksums_ = nullptr, *memory_qsums_ = nullptr, *h_memory_stats_ = nullptr;
+    size_t memory_groups_ = 0;
+    bool memory_capture_staged_ = false;
+    float* memory_window_keys_ = nullptr;
+    float* h_memory_window_keys_ = nullptr;
+    float* h_memory_queries_ = nullptr;
+    float *memory_stats_all_ = nullptr, *h_memory_stats_all_ = nullptr;
+    size_t memory_stats_stride_ = 0;
+    struct FeedbackBuffers {
+        int64_t* config=nullptr;
+        int32_t* rows=nullptr;
+        float *mass=nullptr,*host=nullptr;
+        std::array<int64_t,7> last={-1,-1,-1,-1,-1,-1,-1};
+    };
+    std::vector<FeedbackBuffers> memory_feedback_;
+    uint32_t memory_page_stride_=0;
+    void feedback_call(KvmemMemory&,int,int64_t,int);
+#endif
 
     // device scratch
     float *qraw_ = nullptr, *q_ = nullptr, *kraw_ = nullptr, *k_ = nullptr, *vraw_ = nullptr, *v_ = nullptr,

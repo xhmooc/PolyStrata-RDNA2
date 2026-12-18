@@ -15,6 +15,8 @@
 #include "gdn_mma_control.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
+#include "qwen4_backend.hpp"
+#include "qwen4_batch.hpp"
 #include "qwen4_loop.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #if !defined(STRATA_GPU_METAL)
@@ -35,6 +37,9 @@
 namespace strata::poly {
 
 struct QsaSegSlot;
+#ifdef STRATA_KVMEM
+class DirectIoReader;
+#endif
 
 class Qwen4 final : public Engine {
     friend struct DraftHeadTestAccess;
@@ -42,13 +47,72 @@ public:
     ~Qwen4() override;
     size_t card_row_bytes() const override;
     std::string row_format_tag() const override;
+#ifdef STRATA_KVMEM
+    // Covers single-token decode, both verification rows and every burst
+    // supported by Engine::max_burst_window(). A long prompt is read once,
+    // with an independent previous hidden row, even across a slot handoff.
+    static constexpr int kSlotHiddenRows = 64;
+    float* prompt_hidden(int n) const {
+        if (n <= kSlotHiddenRows || !opt_.memory.budget || !opt_.batch_mtp) return hn_;
+        return seq_state(0, hn_) + size_t(kSlotHiddenRows + 1) * hc_dim_;
+    }
+#endif
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     bool sees() const override { return true; }
     bool card_cache_bias() const override { return true; }
+#ifdef STRATA_KVMEM
+#ifdef KVMEM_Q4_HAS_TOPK
+    friend const Q4Candidates* q4_step_for_sampling(Engine&, const int*, const int32_t*, int, const int32_t*);
+    friend const Q4Candidates* q4_draft_for_sampling(Engine&, const int*, const int32_t*, int, int32_t*);
+    friend const Q4Candidates* q4_window_for_sampling(Engine&, const int32_t*, int);
+#endif
+    void stage_batch_drafts();
+    void commit_batch_window(int first, int keep, int offered);
+    int batch_rows() const { return (opt_.batch_mtp ? 2 : 1) * opt_.batch; }
+    bool fast_solo() const {
+        if (!fast_solo_ || !memory_ready_ || in_step_ || split_ || loop_on() || mega_graph_ || df2_) return false;
+        return opt_.dmtp_dir.empty() ? (draft_ && !block_guess_ && !dmtp_) : bool(dmtp_);
+    }
+    bool fast_batch() const {
+        return fast_batch_ && memory_ready_ && in_step_ && !split_ && (!opt_.batch_mtp || memory_step_capture_) &&
+               !loop_on() && !df2_ && !dmtp_ && !mega_graph_;
+    }
+    bool wide_verify() const { return opt_.batch_mtp && features_.head && fast_batch(); }
+    bool use_narrow_head(int type, int n) const {
+        // Keep the original small Q8_0 batch projection. Solo has a separate profile.
+        return features_.head && ((n <= 8 && fast_solo()) ||
+                                  ((type != 8 || n >= 4) && n <= batch_rows() && fast_batch()));
+    }
+    bool can_defer_refill() const { return features_.defer_refill && fast_solo(); }
+#ifdef KVMEM_Q4_HAS_PACK
+    static bool pack_cpu_rows(const Engine& engine, int n);
+#endif
+#ifdef KVMEM_Q4_HAS_TOPK
+    bool select_candidates() {
+        top_selected_ = top_requested_ && h_top_;
+        return top_selected_;
+    }
+    void collect_candidates(const float* logits, int n, int width = 0);
+#endif
+#endif
 
 protected:
     using Engine::draft_rows;
+#ifdef STRATA_KVMEM
+    void init_memory() override;
+    void clear_memory_capture() override;
+    void prepare_memory_capture(const int32_t*, int) override;
+    void memory_capture_call(int64_t, int) override;
+    void capture_reused_memory_draft() override;
+    void stage_memory_capture(int n) override;
+    void commit_memory_capture(int n) override;
+    bool can_capture_step(int n) const override;
+    void stage_step_capture(const int* seqs, int n) override;
+    void verify_step_capture(const float* keys, size_t width);
+    void commit_step_capture(int row) override;
+    void commit_memory_window(int n) override;
+#endif
 
     void load_geometry() override;
     void load_layer(int il) override;
@@ -89,6 +153,9 @@ protected:
     void commit_ro_verify_tree(int n, const PolyCommitPath& path) override;
 #endif
     void guess_block(int32_t token) override;
+    bool block_draft_uses_target_mtp() const override { return dmtp_ != nullptr; }
+    bool dmtp_active() const override { return dmtp_ != nullptr; }
+    void reset_dmtp_state();
     void on_trunk_done(int64_t pos0, int n) override;
     void on_eval_done(int64_t pos0, int n) override;
     void on_read_done(int64_t pos0, int n) override;
@@ -264,6 +331,9 @@ private:
     };
 
     struct Block {
+#ifdef STRATA_KVMEM
+        int memory_layer = -1;
+#endif
         bool gdn = false;
         bool has_ple = false;
         int idx_block = 0;         ///< compress ratio (4) for QSA layers, 0 for dense/GDN
@@ -456,6 +526,10 @@ private:
     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                              float* out_mixed, void* out_xq, float* out_inj, int n,
                              const Q4GrMoeCombine* moe_combine = nullptr);
+#ifdef KVMEM_Q4_HAS_GR
+    bool try_narrow_gr(const GrWeights& w, float* state, const float* block_out, const float* prev_inj,
+                     float* mixed, void* mixed_q, float* inject, int n);
+#endif
     /// A prompt batch's HC up projection and gate mean as one kernel (q4_gr_up_mean_tc): the FP32 gate is never
     /// written.  The norm before it wrote gr_inv_; false, nothing done, where it does not apply.
     /// rs / w_norm: in place of gr_inv_ and the norm's weights (--hc-fp8's path passes xn as r, and ones).
@@ -483,6 +557,7 @@ private:
 #endif
     float* gr_inv_ = nullptr;   ///< the GR norm's 1 / rms a row and stream (gr_no_xn() on SYCL/Metal, gr_up_fused() on CUDA)
 
+    void index_ple(const int32_t* tokens, int n, bool advance);
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false,
                      bool upload_gpu = true);
     /// The direct PLE reader's rows of `token` at `pos`, the verify window's token at pos - pos_, asked for while
@@ -578,7 +653,8 @@ private:
     size_t ple_row_bytes_ = 0;
     uint64_t ple_table_rows_ = 0;
     size_t ple_table_bytes_ = 0;   ///< the table's bytes in its file
-    uint8_t* h_ple_raw_ = nullptr;   ///< pinned [rows_, ple_n_heads_ * ple_row_bytes_] of rows the reader collected
+    uint8_t* h_ple_raw_ = nullptr;   ///< pinned [h_ple_raw_rows_, ple_n_heads_ * ple_row_bytes_] of rows the reader collected
+    size_t h_ple_raw_rows_ = 0;      ///< allocated row capacity of h_ple_raw_ (rows_ when direct, decode cap when hybrid)
     std::unique_ptr<strata::GgufFile> ple_gg_;   ///< external PLE table GGUF (--ple-gguf); null when read from gg_
     size_t ple_gg_bytes_ = 0;                    ///< file_size() of ple_gg_ (0 when null)
     size_t gg_shadowed_ple_bytes_ = 0;           ///< unused per_layer_token_embd bytes inside gg_ when --ple-gguf overrides it
@@ -602,9 +678,33 @@ private:
     int64_t ple_pr_pos0_ = 0, ple_pr_next_ = 0;   ///< the read's first position, and the next one to ask for
     int ple_pr_seq_ = -1;                         ///< the sequence the read is for (bound_ at read_begins())
     std::unordered_set<uint32_t> ple_pr_asked_;   ///< the rows the read's chunks asked for (each asked once a read)
+#ifdef STRATA_KVMEM
+    // The alternate reader finishes each batch synchronously. The normal PLE reader
+    // continues to own the prompt queue and remains the fallback on a read failure.
+    void prefetch_ple(int32_t first, int32_t second);
+    bool read_buffered_ple(const std::vector<uint32_t>& ids, size_t first = 0);
+    std::vector<uint32_t> pending_ple_ids_;
+    std::unique_ptr<DirectIoReader> buffered_ple_;
+    uint64_t buffered_ple_base_ = 0, buffered_ple_rows_ = 0;
+    const uint8_t* buffered_ple_verify_ = nullptr;
+    bool buffered_ple_decode_ = false;   ///< hybrid Windows KVMem decode buffered PLE when !ple_direct_
+#endif
     /// Last of the PLE members, so that it is destroyed first: its I/O thread stops before the landing places above
     /// (ple_ahead_raw_, ple_pr_) are freed.
     std::unique_ptr<strata::ngram::PleReader> ple_reader_;   ///< rows straight from disk (--ple-direct); null when mapped
+#ifdef STRATA_KVMEM
+    Q4Features features_;
+    bool fast_solo_ = false, fast_batch_ = false;
+#ifdef KVMEM_Q4_HAS_TOPK
+    const Q4Candidates* checked_candidates(int n, int width = 0);
+    Q4Candidates* h_top_ = nullptr;
+#ifdef KVMEM_Q4_HIP_PROFILE
+    friend struct Q4SoloTestAccess;
+    Q4Candidates* d_hip_top_ = nullptr;
+#endif
+    bool top_requested_ = false, top_selected_ = false;
+#endif
+#endif
     bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it
     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
     void* head2_scratch_ = nullptr;
@@ -670,6 +770,34 @@ private:
     float *score_ = nullptr, *awork_ = nullptr, *q8w_ = nullptr, *sg_ = nullptr;
     float* cache_b_ = nullptr;   ///< --cache-bias: each layer's pick bias for the card (slots_moved())
     float* prefill_cache_b_ = nullptr;   ///< --prefill-cache-bias: each layer's pick bias for short prefill (slots_moved())
+#ifdef STRATA_KVMEM
+    float *memory_kpre_ = nullptr, *memory_qpre_ = nullptr;
+    float *memory_ksums_ = nullptr, *memory_qsums_ = nullptr, *h_memory_stats_ = nullptr;
+    static constexpr size_t step_groups_ = 2;
+    size_t memory_groups_ = 0, memory_samples_ = 0;
+    bool memory_capture_staged_ = false;
+    float* memory_step_queries_ = nullptr;
+    float *memory_step_keys_ = nullptr, *h_memory_step_keys_ = nullptr;
+    float *memory_step_draft_ = nullptr, *h_memory_step_draft_ = nullptr;
+    float* memory_window_keys_ = nullptr;
+    float* h_memory_window_keys_ = nullptr;
+    float* memory_first_draft_ = nullptr;
+    float* h_memory_queries_ = nullptr;
+    float* memory_output_q_ = nullptr;
+    float* h_memory_output_q_ = nullptr;
+    bool memory_output_q_ready_ = false;
+    float *memory_stats_all_ = nullptr, *h_memory_stats_all_ = nullptr;
+    size_t memory_stats_stride_ = 0;
+    struct FeedbackBuffers {
+        int64_t* config = nullptr;
+        int32_t* rows = nullptr;
+        float *mass = nullptr, *host = nullptr;
+        std::array<int64_t, 7> last = {-1, -1, -1, -1, -1, -1, -1};
+    };
+    std::vector<FeedbackBuffers> memory_feedback_;
+    uint32_t memory_page_stride_ = 0;
+    void feedback_call(KvmemMemory&, int, int64_t, int);
+#endif
     size_t score_floats_ = 0, work_halves_ = 0;
     bool fattn_ = false, fdec_ = false;
     int64_t fdec_from_ = 0;

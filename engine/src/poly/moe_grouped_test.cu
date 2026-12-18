@@ -234,6 +234,9 @@ void run_case(const FormatCase& fc, int n_embd, int n_ff, int n_expert, int n_us
                 else h_ids[static_cast<size_t>(t * n_used + u)] = static_cast<int32_t>((t * 3 + u) % n_expert);
             }
         }
+        if (n_expert == rr) {
+            for (int i = 0; i < rr; ++i) h_ids[size_t(i)] = i;
+        }
         int32_t* d_ids = upload(h_ids);
 
         // Reference: existing moe_card() sequence (native_mmvq_ids -> swiglu_clamp_q8_rows -> native_mmvq_ids).
@@ -443,6 +446,11 @@ int main(int argc, char** argv) {
     for (const FormatCase& fc : kCases) {
         run_case(fc, 2048, 512, 10, 8, {1, 2, 4, 8}, inf, false, rng, st);
     }
+    // Mixed single and paired rows, all eight pairs and the maximum
+    // number of distinct experts exercise the 64-to-128 transition.
+    run_case({21, 21, "IQ3_S(pairs)"}, 2048, 512, 10, 8, {9, 15, 16}, inf, false, rng, st);
+    run_case({12, 12, "Q4_K(pairs)"}, 2048, 512, 10, 8, {9, 16}, inf, false, rng, st);
+    run_case({8, 8, "Q8_0(distinct)"}, 512, 256, 128, 8, {16}, inf, false, rng, st);
     // Finite clamp + per-expert gate/up scales check on IQ2_XS and Q4_K.
     run_case({17, 17, "IQ2_XS(clamp+sc)"}, 512, 256, 6, 4, {1, 4}, 7.0f, true, rng, st);
     run_case({12, 12, "Q4_K(clamp+sc)"},   512, 256, 6, 4, {1, 4}, 7.0f, true, rng, st);

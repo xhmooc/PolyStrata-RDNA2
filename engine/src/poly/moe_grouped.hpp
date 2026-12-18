@@ -19,7 +19,7 @@ struct PolyMoeFusedArgs {
     const void* xq = nullptr;            ///< device Q8_1 input activations [n_tok, n_embd / 32]
     void* hq = nullptr;                  ///< device Q8_1 intermediate scratch [n_tok * n_used, n_ff / 32]
     float* out = nullptr;                ///< device FP32 down outputs [n_tok * n_used, n_embd]
-    void* grp_buf = nullptr;             ///< optional >= 1024 B scratch for multi-token expert dedup (rr <= 64)
+    void* grp_buf = nullptr;             ///< optional >= 1024 B scratch for multi-token expert dedup (rr <= 128)
     const float* gate_scale = nullptr;   ///< optional per-expert gate scales [n_expert]
     const float* up_scale = nullptr;     ///< optional per-expert up scales [n_expert]
     float clamp_limit = 0.0f;            ///< SwiGLU clamp limit (+inf for unclamped)
@@ -35,14 +35,14 @@ bool poly_moe_fused_enabled() noexcept;
 /// True when the fused 2-launch MoE path supports these quant formats and dimensions.
 bool poly_moe_fused_supported(int gu_type, int d_type, int n_embd, int n_ff) noexcept;
 
-/// Runs the fused 2-launch MoE path (or 3-launch with GPU dedup when n_tok > 1 && n_tok * n_used <= 64 && grp_buf).
+/// Runs the fused 2-launch MoE path (or 3-launch with GPU dedup when n_tok > 1 && n_tok * n_used <= 128 && grp_buf).
 /// Returns false without launching anything if preconditions are not met.
 bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& args, void* stream);
 
 /// Test / benchmark override for 16-warp NT=512 dispatch: -1 = auto (sm_89/sm_120 at 2048x512), 0 = NT=256, 1 = NT=512.
 void poly_moe_fused_set_nt512(int mode) noexcept;
 
-/// Test override for GPU expert dedup grouping: -1 = auto (n_tok > 1 && rr <= 64), 0 = off, 1 = force on when rr <= 64.
+/// Test override for GPU expert dedup grouping: -1 = auto (n_tok > 1 && rr <= 128), 0 = off, 1 = force on when rr <= 128.
 void poly_moe_fused_set_force_group(int mode) noexcept;
 
 }  // namespace strata::poly

@@ -7388,7 +7388,7 @@ __global__ void q4_idx_store_pool_seg_kernel(
         const float* __restrict__ idx_kraw, const float* __restrict__ w_k_norm,
         const QsaSegSlot* __restrict__ d_slots, QsaSegRowMap row_map,
         const long long* __restrict__ at,
-        int idx_dim, int idx_block, int n_rot, float theta_scale, int sections, float eps) {
+        int idx_dim, int idx_block, int n_rot, float theta_scale, int sections, float eps, bool clear_partial) {
     __shared__ float s_vec[256];
     __shared__ float s_part[8];
     const int r = blockIdx.x;
@@ -7411,6 +7411,10 @@ __global__ void q4_idx_store_pool_seg_kernel(
         pool_and_rope_block(raw_cur, ring, w_k_norm, pool + (size_t) b * (size_t) idx_dim,
                             idx_dim, idx_block, n_rot, theta_scale, sections,
                             p, p0, turn_first, nullptr, eps, s_vec, s_part);
+    } else if (clear_partial) {
+        // Only used for a single accepted token per slot. Never race a
+        // second token that might complete the same index block.
+        pool[size_t(p / idx_block) * idx_dim + d] = 0.f;
     }
     ring[(size_t) (p & (kIdxRawRing - 1)) * (size_t) idx_dim + (size_t) d] =
         idx_kraw[(size_t) r * (size_t) idx_dim + (size_t) d];
@@ -7916,12 +7920,12 @@ q4_seg_attend_generic_kernel(const float* __restrict__ q, const QsaSegSlot* __re
 
 void q4_idx_store_pool_seg(const float* idx_kraw, const float* w_k_norm, const QsaSegSlot* d_slots,
                            QsaSegRowMap row_map, const long long* at, int idx_dim, int idx_block, int n_rot,
-                           float theta_scale, int sections, int rows, float eps, void* stream) {
+                           float theta_scale, int sections, int rows, float eps, void* stream, bool clear_partial) {
     if (rows <= 0) return;
     if (rows > kQsaSegMaxRows || idx_dim <= 0 || idx_dim > 256 || !d_slots || !at)
         throw std::invalid_argument("q4_idx_store_pool_seg: invalid geometry or null pointers");
     q4_idx_store_pool_seg_kernel<<<rows, idx_dim, 0, cs(stream)>>>(
-        idx_kraw, w_k_norm, d_slots, row_map, at, idx_dim, idx_block, n_rot, theta_scale, sections, eps);
+        idx_kraw, w_k_norm, d_slots, row_map, at, idx_dim, idx_block, n_rot, theta_scale, sections, eps, clear_partial);
     launched("q4_idx_store_pool_seg");
 }
 

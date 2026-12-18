@@ -5,6 +5,7 @@
 #include "dense_tc.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "vram_physical.hpp"
+#include "strata/kernels/cuda_tc.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
@@ -175,7 +176,7 @@ __device__ __forceinline__ void th_mma(float (&d)[4], const uint32_t (&a)[4], ui
 
 template <bool F16>
 __global__ void __launch_bounds__(128)
-thin_kernel(const uint16_t* __restrict__ X, const __grid_constant__ ThinSegs sg, int T, int K, float beta) {
+thin_kernel(const uint16_t* __restrict__ X, const STRATA_CUDA_GRID_CONSTANT ThinSegs sg, int T, int K, float beta) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     int seg = 0;
     while (seg + 1 < sg.n && static_cast<int>(blockIdx.x) >= sg.tile0[seg + 1]) ++seg;

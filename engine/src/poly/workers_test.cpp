@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <thread>
 #include <vector>
 
@@ -70,6 +71,24 @@ int main() {
     }
 #endif
     int checks = 0;
+    // Give both loops time to park between batches. The callable must live
+    // until finish() returns, even when Aside wakes after the caller.
+    {
+        strata::poly::Aside aside;
+        std::atomic<int> ran{0};
+        const std::function<void()> job = [&] { ++ran; };
+        for (int i = 1; i <= 32; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            aside.start(job);
+            pool.run(16, [&](int) { ++ran; });
+            aside.finish();
+            if (ran.load() != 17 * i) {
+                std::fprintf(stderr, "FAIL: missing or repeated work after idle round %d\n", i);
+                std::_Exit(1);
+            }
+            ++checks;
+        }
+    }
     for (int round = 0; round < 2000; ++round) {
         std::atomic<int> outer{0}, inner{0};
         pool.run(16, [&](int) {

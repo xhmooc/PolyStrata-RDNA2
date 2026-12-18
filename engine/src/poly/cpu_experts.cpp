@@ -15,6 +15,7 @@
 #include "strata/quant/types.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -47,12 +48,36 @@ constexpr int kRowsPerTask = 32;
 constexpr int kRowsStep = 4;   // a gate and up task's rows are a multiple of this, from it up to kRowsPerTask
 constexpr int kRowsPerDownTask = 16;
 constexpr int kRowsOnCaller = 4;   // up to this many rows' activations are quantized by the caller's thread
-constexpr int kSpinsBeforeSleep = 20000;   // legacy fallback (~0.3-1 ms of pause instructions)
 constexpr int kSpinCheckBatch = 256;       // check steady_clock every 256 pauses (~5-10 us, negligible overhead)
 
+#if defined(STRATA_KVMEM) && defined(_WIN32)
+bool kvmem_spins_override(int& out) noexcept {
+    const char* value = std::getenv("KVMEM_POLY_SPINS");
+    if (!value || !*value) return false;
+    const char* end = value + std::strlen(value);
+    int spins = 0;
+    const auto parsed = std::from_chars(value, end, spins);
+    if (parsed.ec == std::errc{} && parsed.ptr == end && spins >= 0 && spins <= 20000) {
+        out = spins;
+        return true;
+    }
+    return false;
+}
+
+const int kSpinsBeforeSleep = [] {
+    int spins = 8000;
+    kvmem_spins_override(spins);
+    return spins;
+}();
+#else
+constexpr int kSpinsBeforeSleep = 20000;   // legacy fallback (~0.3-1 ms of pause instructions)
+#endif
+
 // Time-based hybrid spin-wait budget in microseconds (STRATA_POLY_CPU_SPIN_US).
-// Bridges GPU layer/draft gaps (0.5-2.0 ms) so Windows 11 workers avoid OS WaitOnAddress wake jitter across 40 layers/step.
-// Set STRATA_POLY_CPU_SPIN_US=0 to revert to legacy fixed kSpinsBeforeSleep.
+// Upstream Windows defaults to 2500 us to bridge GPU layer/draft gaps, but KVMem Windows builds keep
+// kSpinsBeforeSleep (default 8000, tuned via KVMEM_POLY_SPINS) by default so Qwen4's 32-thread PLE
+// gather pool and concurrent batch steps do not contend with 2.5 ms busy-spins.
+// Set STRATA_POLY_CPU_SPIN_US=N (>0) explicitly to opt in to microsecond spinning on KVMem Windows builds.
 int64_t cpu_spin_us() noexcept {
     static const int64_t us = []() -> int64_t {
         const char* v = std::getenv("STRATA_POLY_CPU_SPIN_US");
@@ -61,7 +86,9 @@ int64_t cpu_spin_us() noexcept {
             if (n <= 0) return 0;
             return n > 20000 ? 20000 : static_cast<int64_t>(n);
         }
-#if defined(_WIN32)
+#if defined(STRATA_KVMEM) && defined(_WIN32)
+        return 0;
+#elif defined(_WIN32)
         return 2500;
 #else
         return 0;
@@ -110,7 +137,8 @@ struct Rows {
     Q::DotRowsFn dots = nullptr;   // the same products for several activation rows at once, where there is one
     Q::DotX4Fn x4 = nullptr;       // four weight rows against one activation row, each value dot's bits, where there is one
     ActFn act = nullptr;
-    int weight_type = 0;   // GGML weight type id (for opt-in STRATA_POLY_CPU_IQ8=1 8-token AVX2/VNNI dispatch)
+    int weight_type = 0;   // GGML weight type id (for 8-token AVX2/VNNI dispatch)
+    bool iq8_ok = false;   // true only when dot->isa matches AVX2/AVX-VNNI so 8-row IQ matches t.dot bit-for-bit
     int blck = 1;          // values a block of the weights
     int act_blck = 1;      // values a block of the activations
     size_t act_block = 4;  // bytes a block of the activations
@@ -140,6 +168,7 @@ Rows rows_of(int type) {
     // table keeps) need not give dot's bits.  cpu_x4_test checks that each one taken here does.
     const Q::DotX4Kernel* x4 = Q::dot_x4_kernel(t->type, arith, dot->isa);
     if (x4 != nullptr && x4->isa == dot->isa) r.x4 = x4->fn;
+    r.iq8_ok = (dot->isa == Q::Isa::Avx2 || dot->isa == Q::Isa::AvxVnni) && cpu_iq8_supported(type);
     r.act = act->fn;
     r.blck = t->blck;
     r.act_blck = a->blck;
@@ -177,7 +206,7 @@ int cpu_iq8_min_m(int type, bool has_dots) noexcept {
 void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint8_t* w, size_t row_bytes,
               const void* const* a) {
     if (m >= cpu_iq8_min_m(t.weight_type, t.dots != nullptr) && (n % 256) == 0 && cpu_iq8_enabled() &&
-        cpu_iq8_supported(t.weight_type)) {
+        t.iq8_ok) {
         for (int q = 0; q < nr; ++q) {
             cpu_iq8_dot_rows(t.weight_type, n, m, s[q], w + (size_t) q * row_bytes, a);
         }
@@ -922,7 +951,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
 
         static thread_local std::vector<float> one;   // an output value of every use across this task's rows [r0, r1)
         one.resize((size_t) span * (size_t) n);
-        const bool iq8_down = (n_ff % 256) == 0 && cpu_iq8_enabled() && cpu_iq8_supported(d_type);
+        const bool iq8_down = (n_ff % 256) == 0 && cpu_iq8_enabled() && td.iq8_ok;
         // Stream all `span` contiguous weight rows of one expert u before moving to expert u + 1, keeping u's
         // quantized hidden vector(s) hot in L1d and avoiding cross-expert DRAM page thrashing when td.x4 is null.
         for (int u = 0; u < n_run; ++u) {

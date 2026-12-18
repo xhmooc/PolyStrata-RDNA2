@@ -10,6 +10,7 @@
 #include "basinkv.hpp"
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
+#include <array>
 
 namespace strata::poly {
 
@@ -24,6 +25,16 @@ public:
     bool card_cache_bias() const override { return true; }
 
 protected:
+#ifdef STRATA_KVMEM
+    void init_memory() override;
+    void clear_memory_capture() override;
+    void prepare_memory_capture(const int32_t*,int) override;
+    void memory_capture_call(int64_t,int) override;
+    void capture_reused_memory_draft() override;
+    void stage_memory_capture(int n) override;
+    void commit_memory_capture(int n) override;
+    void commit_memory_window(int n) override;
+#endif
     void load_geometry() override;
     void load_layer(int il) override;
     void begin_pass() override;
@@ -80,6 +91,9 @@ protected:
 private:
     /// A layer's weights beside the ones every architecture has (Layer), and its places in the state and caches.
     struct Block {
+#ifdef STRATA_KVMEM
+        int memory_layer = -1;
+#endif
         bool gdn = false;   ///< the gated delta net; else attention over the cache
         Dev wo;
         // gated delta net
@@ -187,6 +201,27 @@ private:
     float* cache_b_ = nullptr;   ///< --cache-bias: each layer's pick bias for the card (slots_moved())
     float* prefill_cache_b_ = nullptr;   ///< --prefill-cache-bias: each layer's pick bias for short prefill (slots_moved())
     float* awork_ = nullptr;   ///< a prompt batch's attention (attend_batch)
+#ifdef STRATA_KVMEM
+    float *memory_kpre_ = nullptr, *memory_qpre_ = nullptr;
+    float *memory_ksums_ = nullptr, *memory_qsums_ = nullptr, *h_memory_stats_ = nullptr;
+    size_t memory_groups_ = 0;
+    bool memory_capture_staged_ = false;
+    float* memory_window_keys_ = nullptr;
+    float* h_memory_window_keys_ = nullptr;
+    float* memory_first_draft_ = nullptr;
+    float* h_memory_queries_ = nullptr;
+    float *memory_stats_all_ = nullptr, *h_memory_stats_all_ = nullptr;
+    size_t memory_stats_stride_ = 0;
+    struct FeedbackBuffers {
+        int64_t* config=nullptr;
+        int32_t* rows=nullptr;
+        float *mass=nullptr,*host=nullptr;
+        std::array<int64_t,7> last={-1,-1,-1,-1,-1,-1,-1};
+    };
+    std::vector<FeedbackBuffers> memory_feedback_;
+    uint32_t memory_page_stride_=0;
+    void feedback_call(KvmemMemory&,int,int64_t,int);
+#endif
     float* q8w_ = nullptr;             ///< a q8 prompt batch's K and V blocks, dequantized to fp16 (kwork | vwork)
     size_t work_halves_ = 0;           ///< the halves of each of q8w_'s two halves (kQ8WorkRows rows at most)
     bool fattn_ = false;               ///< a prompt batch through fattn_q8() / fattn_f16() (STRATA_FATTN=0: never)

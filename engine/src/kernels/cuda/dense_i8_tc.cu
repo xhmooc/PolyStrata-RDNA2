@@ -11,6 +11,7 @@
 //   - Prompt prefill (`dense_i8_tc_prefill`): quantizes FP16 activations -> block_q8_1 into caller's scratch, then runs
 //     64-row x 64-token INT8 Tensor Core tiles reading quantized GGUF weight blocks directly (no global FP16 weight
 //     dequantization round-trip).
+#include "strata/kernels/cuda_tc.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
 
 #include <cuda_fp16.h>
@@ -1699,7 +1700,11 @@ int current_cc() {
 }  // namespace
 
 bool dense_i8_tc_supported() {
-    return current_cc() >= 75;
+#if defined(__HIPCC__)
+    return false;
+#else
+    return current_cc() >= 75 && cuda_current_device_has_tensor_cores();
+#endif
 }
 
 bool dense_i8_tc_type_ok(int ggml_type) noexcept {

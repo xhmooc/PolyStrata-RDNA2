@@ -697,6 +697,10 @@ def carry_leg(carry: dict, leg: dict) -> None:
     carry.setdefault("prompt_ms", float(leg.get("prompt_ms") or 0.0))
     if leg.get("prompt_read") is not None:
         carry.setdefault("prompt_read", int(leg["prompt_read"]))
+    for key in ("prefill_compute_ms", "kvmem_ms", "kvmem_restore_ms",
+                "kvmem_paging_ms", "kvmem_checkpoint_ms", "kvmem_recall_ms"):
+        if leg.get(key) is not None:
+            carry.setdefault(key, float(leg[key]))
 
 
 def add_carry(carry: dict, last: dict) -> dict:
@@ -711,6 +715,10 @@ def add_carry(carry: dict, last: dict) -> dict:
             out[key] = int(carry[key]) + int(last.get(key) or 0)
     if "prompt_read" in carry:
         out["prompt_read"] = carry["prompt_read"]
+    for key in ("prefill_compute_ms", "kvmem_ms", "kvmem_restore_ms",
+                "kvmem_paging_ms", "kvmem_checkpoint_ms", "kvmem_recall_ms"):
+        if key in carry:
+            out[key] = carry[key]
     return out
 
 
@@ -749,7 +757,11 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms and decode_ms > 0 else None,
             # the speculative drafts, as llama.cpp names them (from PR #83, @mikicvi): only when the engine reported them
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
-               if last.get("drafts_offered") is not None else {})}
+               if last.get("drafts_offered") is not None else {}),
+            **({key: round(float(last[key]), 1) for key in (
+                "prefill_compute_ms", "kvmem_ms", "kvmem_restore_ms",
+                "kvmem_paging_ms", "kvmem_checkpoint_ms", "kvmem_recall_ms")
+                if last.get(key) is not None})}
 
 
 def request_stats(segments: list[dict]) -> dict:
@@ -763,7 +775,9 @@ def request_stats(segments: list[dict]) -> dict:
         else:
             result.pop(key, None)
     for key in ("prompt_ms", "decode_ms", "generated", "drafts_offered", "drafts_accepted",
-                "hits", "lookups", "offloaded", "ram_blobs", "file_blobs", "file_mb", "experts_streamed"):
+                "hits", "lookups", "offloaded", "ram_blobs", "file_blobs", "file_mb", "experts_streamed",
+                "prefill_compute_ms", "kvmem_ms", "kvmem_restore_ms",
+                "kvmem_paging_ms", "kvmem_checkpoint_ms", "kvmem_recall_ms"):
         if key in ("decode_ms", "generated") and any(segment.get(key) is None for segment in segments):
             result[key] = None
         elif any(segment.get(key) is not None for segment in segments):

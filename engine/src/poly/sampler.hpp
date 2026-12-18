@@ -72,6 +72,30 @@ public:
         return cand_[std::discrete_distribution<size_t>(p_.begin(), p_.end())(rng)].id;
     }
 
+    // Use the very same proposal weights for drawing q and for rejection.
+    // The compact GPU rows are in token order, with all the request's top k.
+    template <int K>
+    struct Proposal {
+        int32_t ids[K];
+        float weights[K];
+        int n = 0;
+    };
+
+    template <int K>
+    int32_t propose(const float* logits, const int32_t* ids, int width, const Sampling& s,
+                    const std::vector<int32_t>& history, std::mt19937_64& rng, Proposal<K>& q) {
+        q.n = 0;
+        int32_t greedy = 0;
+        if (!build_target_dist(logits, width, s, history, greedy)) return ids[greedy];
+        if (cand_.size() > size_t(K)) return ids[cand_.front().id];
+        q.n = int(cand_.size());
+        for (int j = 0; j < q.n; ++j) {
+            q.ids[j] = ids[cand_[j].id];
+            q.weights[j] = float(p_[j]);
+        }
+        return q.ids[std::discrete_distribution<size_t>(q.weights, q.weights + q.n)(rng)];
+    }
+
     /// Exact Leviathan lossless speculative rejection sampling (Basalt 0a8fc0ca / b8953f40 / #1485).
     /// Computes the exact filtered target distribution p(x) (after logit_bias, repetition/freq/presence penalties,
     /// top_k, top_p, min_p, temperature), accepts `draft_token` with probability min(1, p(d) / q(d)), and on
@@ -82,11 +106,17 @@ public:
     /// `tok_out` to the exact residual-sampled replacement token).
     bool verify_leviathan(const float* logits, int n_vocab, const Sampling& s, const std::vector<int32_t>& history,
                           std::mt19937_64& rng, int32_t draft_token, const int32_t* q_ids, const float* q_p, int q_n,
-                          int32_t& tok_out) {
+                          int32_t& tok_out, const int32_t* ids = nullptr, int full_width = 0) {
         int32_t greedy_tok = 0;
         if (!build_target_dist(logits, n_vocab, s, history, greedy_tok)) {
-            tok_out = greedy_tok;
+            tok_out = ids ? ids[greedy_tok] : greedy_tok;
             return tok_out == draft_token;
+        }
+        // The proposal may include tokens outside the target top-k. Restore
+        // real token ids before computing either q(d) or the positive residual.
+        if (ids) {
+            for (Cand& c : cand_) c.id = ids[c.id];
+            n_vocab = full_width;
         }
 
         // Normalize proposal distribution q in double precision (merging any duplicate ids).

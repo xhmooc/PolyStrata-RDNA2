@@ -16,11 +16,10 @@ int64_t Inkling2::whole(int64_t at, int64_t m) const {
     for (const Image& im : images_) {
         if (at >= im.at + im.n) continue;
         if (at < im.at) return std::min(m, im.at - at);
-        if (at != im.at) throw std::logic_error("a sequence cannot go on from the middle of a picture");
-        if (im.n > rows_)
-            throw std::runtime_error("a picture of " + std::to_string(im.n) + " rows is more than a prompt batch (" +
-                                     std::to_string(rows_) + "): raise --prompt-batch or lower the picture's tokens");
-        return im.n;
+        // Attention over Inkling 2 picture rows stays causal, so a large image
+        // (or one larger than --prompt-batch / KVMem append_room) can safely run
+        // across consecutive pure-picture eval() chunks without mixing text rows.
+        return std::min<int64_t>({m, rows_, im.at + im.n - at});
     }
     return m;
 }

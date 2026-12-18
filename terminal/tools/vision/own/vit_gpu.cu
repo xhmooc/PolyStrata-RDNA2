@@ -1519,20 +1519,33 @@ struct VitGpuImpl {
             fa_wmma_hdp = 0;
             const char* e = std::getenv("STRATA_VIT_FA_WMMA");
             const char* em = std::getenv("STRATA_VIT_FA_MMA");
-            int major = 0, optin = 0;
+            const bool force_wmma = e && std::atoi(e) == 1;
+            int major = 0, minor = 0, optin = 0;
             if (!(e && std::atoi(e) == 0) && HD % 8 == 0 && hdp >= 64 && hdp <= 128 &&
                 cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
                 cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess && major >= 7) {
-                fa_mma = major >= 8 && !(em && std::atoi(em) == 0);
-                if (fa_mma) fa_wmma_bk = kFaMmaBK;
-                else switch (hdp) {
-                    case 64: fa_wmma_bk = fa_wmma_pick<64>(optin); break;
-                    case 80: fa_wmma_bk = fa_wmma_pick<80>(optin); break;
-                    case 96: fa_wmma_bk = fa_wmma_pick<96>(optin); break;
-                    case 112: fa_wmma_bk = fa_wmma_pick<112>(optin); break;
-                    default: fa_wmma_bk = fa_wmma_pick<128>(optin); break;
+                bool no_tc = false;
+                if (!force_wmma && major == 7 && minor >= 5) {
+                    cudaDeviceProp prop{};
+                    if (cudaGetDeviceProperties(&prop, device) == cudaSuccess &&
+                        (std::strstr(prop.name, "GTX 16") != nullptr ||
+                         std::strstr(prop.name, "MX450") != nullptr ||
+                         std::strstr(prop.name, "MX550") != nullptr))
+                        no_tc = true;
                 }
-                if (fa_wmma_bk > 0) fa_wmma_hdp = hdp;
+                if (!no_tc) {
+                    fa_mma = major >= 8 && !(em && std::atoi(em) == 0);
+                    if (fa_mma) fa_wmma_bk = kFaMmaBK;
+                    else switch (hdp) {
+                        case 64: fa_wmma_bk = fa_wmma_pick<64>(optin); break;
+                        case 80: fa_wmma_bk = fa_wmma_pick<80>(optin); break;
+                        case 96: fa_wmma_bk = fa_wmma_pick<96>(optin); break;
+                        case 112: fa_wmma_bk = fa_wmma_pick<112>(optin); break;
+                        default: fa_wmma_bk = fa_wmma_pick<128>(optin); break;
+                    }
+                    if (fa_wmma_bk > 0) fa_wmma_hdp = hdp;
+                }
             }
             (void) cudaGetLastError();
         }

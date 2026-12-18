@@ -4,6 +4,7 @@
 #include "strata/poly/kernels.hpp"
 #include "bell.cuh"
 #include "bell_limits.hpp"
+#include "strata/kernels/cuda_tc.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #ifdef STRATA_POLY_GDN_MMA
@@ -1863,12 +1864,13 @@ __global__ void add_bias_kernel(const float* __restrict__ b, float* __restrict__
 // With `at`, the first token's position is what the card holds there when the launch runs.
 // YARN (head_norm_rope_yarn, laguna's full layers): the angle and the magnitude as ggml's rope_yarn makes them; the
 // other instantiation is the kernel as it was, which every other caller runs.
-template <bool YARN>
+template <bool YARN, bool Capture = false, bool Rows = false>
 __global__ void head_norm_rope_kernel(const float* __restrict__ x, int x_stride, const float* __restrict__ w,
                                       float* __restrict__ y, int dim, int heads, int n_rot, float theta_scale,
                                       const float* __restrict__ freq, long long pos, float eps,
                                       const int* __restrict__ axes, int sections,
-                                      const long long* __restrict__ at, int at_stride, RopeYarn yarn) {
+                                      const long long* __restrict__ at, int at_stride, RopeYarn yarn, float* __restrict__ normalized,
+                                      size_t normalized_stride = 0) {
     __shared__ float part[8];
     const float* xr = x + size_t(blockIdx.x) * x_stride;
     float* yr = y + size_t(blockIdx.x) * dim;
@@ -1881,6 +1883,11 @@ __global__ void head_norm_rope_kernel(const float* __restrict__ x, int x_stride,
     const float own = at_stride ? float(at[size_t(tok) * at_stride]) : float((at ? *at : pos) + tok);
     const int half = n_rot / 2;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        if constexpr (Capture) {
+            const size_t dst = Rows ? size_t(tok) * normalized_stride + size_t(blockIdx.x % heads) * dim
+                                    : size_t(blockIdx.x) * dim;
+            normalized[dst + i] = w ? xr[i] * scale * w[i] : xr[i] * scale;
+        }
         if (i >= n_rot) {
             yr[i] = w ? xr[i] * scale * w[i] : xr[i] * scale;
             continue;
@@ -1914,6 +1921,32 @@ __global__ void head_norm_rope_kernel(const float* __restrict__ x, int x_stride,
 // which ends at the launch's last token.  p0 is the launch's first token's position.
 __device__ __forceinline__ long long attn_last(long long p0, int tokens, long long last) {
     return last == -2 ? p0 + tokens - 1 : last;
+}
+
+template<int BlockTokens>
+__global__ void kvmem_key_sums_kernel(const float* __restrict__ normalized, float* __restrict__ sums,
+                                     int width, int rows, long long first, long long capture_first, int groups,
+                                     const long long* __restrict__ at) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= width) return;
+    if (at) capture_first = first = *at;
+    const long long block = first / BlockTokens + blockIdx.y;
+    const int lo = int(max(0LL, block * BlockTokens - first));
+    const int hi = int(min((long long)rows, block * BlockTokens + BlockTokens - first));
+    const long long group = block - capture_first / BlockTokens;
+    if (hi <= lo || group < 0 || group >= groups) return;
+    float sum = 0.f;
+    for (int t = lo; t < hi; ++t) sum += normalized[size_t(t) * width + d];
+    sums[size_t(group) * width + d] += sum;
+}
+
+__global__ void kvmem_query_sum_kernel(const float* __restrict__ normalized, float* __restrict__ sum,
+                                      int width, int first, int last) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= width) return;
+    float value = 0.f;
+    for (int t = first; t < last; ++t) value += normalized[size_t(t) * width + d];
+    sum[d] += value;
 }
 
 // The rows the token at position p attends: how many, and the first of them.  They end at its own row, or at row
@@ -2693,14 +2726,36 @@ __global__ void attn_softmax_block_kernel(float* __restrict__ score, half* __res
         __syncthreads();
         const float sink = b.sink[size_t(tok) * n_head + head];
         const long long p = pos + tok;
-        for (int j = j0 + threadIdx.x; j < j1; j += blockDim.x) {
-            const long long dist = p - (row0 + j);
-            float add = 0.0f;
-            if (dist >= 0 && dist < b.extent) {
-                const float* col = b.table + size_t(dist) * b.n_rel;
-                for (int i = 0; i < b.n_rel; ++i) add += col[i] * rs[i];
+        if (b.page_starts) {
+            const unsigned pt = unsigned(b.page_tokens);
+            const bool pow2 = pt > 0u && (pt & (pt - 1u)) == 0u;
+            const int shift = pow2 ? (__ffs(int(pt)) - 1) : 0;
+            const unsigned long long mask = pow2 ? (unsigned long long)(pt - 1u) : 0ull;
+            const unsigned long long up = (unsigned long long) p;
+            const long long lp = pow2 ? (b.page_starts[up >> shift] + (long long) (up & mask))
+                                      : (b.page_starts[up / pt] + (long long) (up % pt));
+            for (int j = j0 + threadIdx.x; j < j1; j += blockDim.x) {
+                const unsigned long long uk = (unsigned long long) (row0 + j);
+                const long long lk = pow2 ? (b.page_starts[uk >> shift] + (long long) (uk & mask))
+                                          : (b.page_starts[uk / pt] + (long long) (uk % pt));
+                const long long dist = lp - lk;
+                float add = 0.0f;
+                if (dist >= 0 && dist < b.extent) {
+                    const float* col = b.table + size_t(dist) * b.n_rel;
+                    for (int i = 0; i < b.n_rel; ++i) add += col[i] * rs[i];
+                }
+                row[j] += add - sink;
             }
-            row[j] += add - sink;
+        } else {
+            for (int j = j0 + threadIdx.x; j < j1; j += blockDim.x) {
+                const long long dist = p - (row0 + j);
+                float add = 0.0f;
+                if (dist >= 0 && dist < b.extent) {
+                    const float* col = b.table + size_t(dist) * b.n_rel;
+                    for (int i = 0; i < b.n_rel; ++i) add += col[i] * rs[i];
+                }
+                row[j] += add - sink;
+            }
         }
     }
     float mx = -INFINITY;
@@ -3949,9 +4004,15 @@ int kernels_ptx() {
 #endif
 }
 
-// Whether the tensor-core kernels run as such here: built for Turing or newer (STRATA_POLY_MMA), and not from a PTX
-// of an older card compiled for this one.
-bool tensor_cores() { return kernels_ptx() >= 75; }
+// Whether the tensor-core kernels run as such here: built for Turing or newer (STRATA_POLY_MMA), not from a PTX
+// of an older card compiled for this one, and running on a GPU with physical Tensor Cores (excluding GTX 16xx/MX).
+bool tensor_cores() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    return kernels_ptx() >= 75 && strata::kernels::cuda_current_device_has_tensor_cores();
+#endif
+}
 
 void blas_ck(cublasStatus_t s, const char* what) {
     if (s != CUBLAS_STATUS_SUCCESS)
@@ -4969,20 +5030,51 @@ void head_norm_rope(const float* x, int x_stride, const float* w, float* y, int 
                     float theta_scale, int64_t pos, int rows, float eps, void* stream, const float* freq,
                     const int32_t* axes, int sections, const long long* at) {
     head_norm_rope_kernel<false><<<rows * heads, dim >= 256 ? 256 : 128, 0, cs(stream)>>>(
-        x, x_stride, w, y, dim, heads, n_rot, theta_scale, freq, (long long) pos, eps, axes, sections, at, 0, RopeYarn{});
+        x, x_stride, w, y, dim, heads, n_rot, theta_scale, freq, (long long) pos, eps, axes, sections, at, 0, RopeYarn{}, nullptr);
 }
 
 void head_norm_rope_yarn(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,
                          float theta_scale, int64_t pos, int rows, float eps, void* stream, const RopeYarn& yarn,
                          const long long* at) {
     head_norm_rope_kernel<true><<<rows * heads, dim >= 256 ? 256 : 128, 0, cs(stream)>>>(
-        x, x_stride, w, y, dim, heads, n_rot, theta_scale, nullptr, (long long) pos, eps, nullptr, 1, at, 0, yarn);
+        x, x_stride, w, y, dim, heads, n_rot, theta_scale, nullptr, (long long) pos, eps, nullptr, 1, at, 0, yarn, nullptr);
 }
 
 void head_norm_rope_rows(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,
                          float theta_scale, int rows, float eps, void* stream, int sections, const long long* turns) {
     head_norm_rope_kernel<false><<<rows * heads, dim >= 256 ? 256 : 128, 0, cs(stream)>>>(
-        x, x_stride, w, y, dim, heads, n_rot, theta_scale, nullptr, 0LL, eps, nullptr, sections, turns, 2, RopeYarn{});
+        x, x_stride, w, y, dim, heads, n_rot, theta_scale, nullptr, 0LL, eps, nullptr, sections, turns, 2, RopeYarn{}, nullptr);
+}
+
+void head_norm_rope_capture_rows(const float* x, int x_stride, const float* w, float* y, float* normalized,
+                                 size_t normalized_stride, int dim, int heads, int n_rot, float theta_scale,
+                                 int rows, float eps, void* stream, int sections, const long long* turns) {
+    head_norm_rope_kernel<false, true, true><<<rows * heads, dim >= 256 ? 256 : 128, 0, cs(stream)>>>(
+        x, x_stride, w, y, dim, heads, n_rot, theta_scale, nullptr, 0LL, eps, nullptr, sections, turns, 2,
+        RopeYarn{}, normalized, normalized_stride);
+}
+
+void head_norm_rope_capture(const float* x, int x_stride, const float* w, float* y, float* normalized,
+                           int dim, int heads, int n_rot, float theta_scale, int64_t pos, int rows, float eps,
+                           void* stream, const float* freq, const int32_t* axes, int sections, const long long* at) {
+    head_norm_rope_kernel<false, true><<<rows * heads, dim >= 256 ? 256 : 128, 0, cs(stream)>>>(
+        x, x_stride, w, y, dim, heads, n_rot, theta_scale, freq, (long long)pos, eps, axes, sections, at, 0, RopeYarn{}, normalized);
+}
+
+void kvmem_key_sums(const float* normalized, float* sums, int width, int rows, int64_t first,
+                    int64_t capture_first, int groups, int block_tokens, void* stream, const long long* at) {
+    if (block_tokens == 32)
+        kvmem_key_sums_kernel<32><<<dim3(grid(width, 256), (rows + 31) / 32 + 1), 256, 0, cs(stream)>>>(
+            normalized, sums, width, rows, first, capture_first, groups, at);
+    else if (block_tokens == 64)
+        kvmem_key_sums_kernel<64><<<dim3(grid(width, 256), (rows + 63) / 64 + 1), 256, 0, cs(stream)>>>(
+            normalized, sums, width, rows, first, capture_first, groups, at);
+    else throw std::invalid_argument("KVMem block tokens must be 32 or 64");
+}
+
+void kvmem_query_sum(const float* normalized, float* sum, int width, int first, int last, void* stream) {
+    if (last > first)
+        kvmem_query_sum_kernel<<<grid(width, 256), 256, 0, cs(stream)>>>(normalized, sum, width, first, last);
 }
 
 void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows, float* score,
@@ -5901,6 +5993,8 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
     const int per = n_head / kv_heads, width = kv_heads * dim;
     if (bias && (bias->n_rel < 1 || bias->n_rel > 64 || !bias->r || !bias->sink || !bias->table))
         throw std::invalid_argument("attend_batch: a bias has 1 to 64 values a head, a sink a head and a table");
+    if (bias && bias->page_starts && bias->page_tokens <= 0)
+        throw std::invalid_argument("attend_batch: page_starts needs a positive page_tokens");
     // The fp16-only dim==64 fast path reads the fp16 caches, which are null under q8 (a q8 cache is load-restricted
     // to qwen35moe's head_dim 128, so it never reaches here); guard explicitly so it is provably not taken for q8.
     if (dim == 64 && per == 4 && window == 0 && ring == 0 && !whole && !sinks && !ml_out && kq8.codes == nullptr &&

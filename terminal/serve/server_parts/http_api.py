@@ -645,6 +645,10 @@ MODEL_CARD_SAMPLING = {
     # Hy4-Flash (HY-4-Flash-200B): HuggingFace model card defaults when request/config omits sampling
     "hy4flash": {"thinking": {"temperature": 0.9, "top_p": 1.0},
                  "instruct": {"temperature": 0.9, "top_p": 1.0}},
+    # Inkling 2 Mini (Thinking Machines Lab): official model card top_p 1.0 and top_k 0 (off -> engine 64),
+    # with local KVMem default temperature 0.7
+    "inkling2_loop": {"thinking": {"temperature": 0.7, "top_p": 1.0, "top_k": 0},
+                      "instruct": {"temperature": 0.7, "top_p": 1.0, "top_k": 0}},
 }
 
 
@@ -671,6 +675,8 @@ def model_card_sampling(arch, thinking, greedy=False) -> dict:
     `greedy` (temperature 0 asked for, see asks_greedy): without the card's penalties, so a greedy request stays greedy.
     A penalty makes the engine sample from its logits: the answer is no longer the greedy one, and the MTP drafts
     (greedy requests only) never run - with Qwen3.6's presence_penalty 1.5, 0 drafts on every temperature-0 request."""
+    if arch == "inkling2":
+        arch = "inkling2_loop"
     sets = MODEL_CARD_SAMPLING.get(arch) if arch else None
     card = dict(sets["thinking" if thinking else "instruct"]) if sets else {}
     if greedy:

@@ -12,6 +12,54 @@ namespace strata::poly {
 inline constexpr uint64_t kDefaultWddmVramFloorBytes = uint64_t(1) << 30;      // 1 GiB WDDM safety floor
 inline constexpr uint64_t kDefaultArenaHysteresisBytes = uint64_t(64) << 20;  // 64 MiB hysteresis band
 inline constexpr int64_t kDefaultVramPollIntervalMs = 120;                    // rate-limit DXGI/CUDA polls
+inline constexpr int kElasticHeadroomAuto = -1;                               // machine-adaptive WDDM ceiling
+
+struct AdaptiveHeadroomInput {
+    bool valid = false;
+    int64_t physical_total_bytes = 0;
+    int64_t physical_free_bytes = 0;
+    int64_t dxgi_budget_bytes = 0;
+    int64_t dxgi_local_bytes = 0;
+    int64_t dxgi_budget_peak_bytes = 0;   // highest DXGI budget observed in this session
+    int requested_headroom_mib = 128;     // kElasticHeadroomAuto (-1) or explicit 0..1024
+    int physical_reserve_mib = 512;       // NVML adapter-wide free floor
+    int learned_limit_mib = -1;           // tightened by alloc/spill backoff, or -1 if none
+};
+
+/// Compute the effective steady-decode WDDM headroom ceiling (MiB above DXGI budget).
+/// Explicit non-negative requests keep their exact fixed ceiling (clamped by any learned backoff).
+/// Adaptive mode (kElasticHeadroomAuto) sizes the ceiling from unclaimed WDDM slack minus competing
+/// processes' VRAM, physical_reserve_mib, a 64 MiB cliff cushion, and any live DXGI budget drop,
+/// quantized to 64 MiB arena pieces and capped per card VRAM tier (256 / 384 / 512 MiB).
+inline int compute_adaptive_wddm_headroom_mib(const AdaptiveHeadroomInput& in) {
+    if (in.requested_headroom_mib >= 0) {
+        const int cap = std::min(in.requested_headroom_mib, 1024);
+        return in.learned_limit_mib >= 0 ? std::min(cap, std::max(0, in.learned_limit_mib)) : cap;
+    }
+    if (!in.valid || in.physical_total_bytes <= 0 || in.dxgi_budget_bytes <= 0) return 0;
+
+    constexpr int64_t kMiB = int64_t(1) << 20;
+    constexpr int64_t kAutoCushionBytes = int64_t(64) * kMiB;
+    const int64_t total_mib = in.physical_total_bytes / kMiB;
+    const int tier_cap_mib = total_mib <= 8704 ? 256 : (total_mib <= 12800 ? 384 : 512);
+
+    const int64_t phys_free = std::max<int64_t>(0, std::min(in.physical_free_bytes, in.physical_total_bytes));
+    const int64_t total_used = in.physical_total_bytes - phys_free;
+    const int64_t local_used = std::max<int64_t>(0, in.dxgi_local_bytes);
+    const int64_t other_used = total_used > local_used ? total_used - local_used : 0;
+
+    const int64_t ref_budget = std::max(in.dxgi_budget_bytes, in.dxgi_budget_peak_bytes);
+    const int64_t budget_drop = ref_budget > in.dxgi_budget_bytes ? ref_budget - in.dxgi_budget_bytes : 0;
+    const int64_t base_slack = in.physical_total_bytes > ref_budget ? in.physical_total_bytes - ref_budget : 0;
+    const int64_t reserve_bytes = int64_t(std::max(in.physical_reserve_mib, 0)) * kMiB;
+    const int64_t deductions = reserve_bytes + other_used + kAutoCushionBytes + budget_drop;
+    const int64_t unclaimed = base_slack > deductions ? base_slack - deductions : 0;
+
+    int auto_mib = int((unclaimed / kMiB) / 64) * 64;
+    auto_mib = std::max(0, std::min(auto_mib, tier_cap_mib));
+    if (in.learned_limit_mib >= 0) auto_mib = std::min(auto_mib, std::max(0, in.learned_limit_mib));
+    return auto_mib;
+}
 
 // Match src/core/device.cu's STRATA_WDDM_MARGIN_MIB parsing so startup sizing and runtime guard enforce the same floor.
 inline uint64_t parse_wddm_vram_floor_bytes(const char* env_value) {

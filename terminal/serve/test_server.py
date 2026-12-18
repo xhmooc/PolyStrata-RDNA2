@@ -3033,6 +3033,7 @@ class DoneLineEngine(MockEngine):
         self.done_lines = list(done_lines)
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.cache_reuse = {}  # StrataEngine resets these metrics for each request.
         try:
             yield from super().generate(ids, max_new, sampling, cancel, embeddings)
         finally:
@@ -3809,7 +3810,7 @@ class CancelledRead(unittest.TestCase):
     line's 15th field), not the whole prompt; an older engine's line (no such field) keeps the whole prompt."""
 
     def test_parse_done_read_field(self):
-        e = SimpleNamespace()
+        e = SimpleNamespace(cache_reuse={})
         StrataEngine._parse_done(e, "DONE 0 98179 17565.0 0.0 cancel 0 0 0 0 0 0 0 0.0 12288")
         self.assertEqual((e.last["prompt_tokens"], e.last["prompt_read"], e.last["finish"]), (98179, 12288, "cancel"))
         StrataEngine._parse_done(e, "DONE 0 98179 17565.0 0.0 cancel 0 0 0 0 0 0 0 0.0")
@@ -3818,7 +3819,7 @@ class CancelledRead(unittest.TestCase):
     def test_parse_done_chunk_fields(self):
         """The prompt's first chunk and its streamed expert blobs come as key=value fields after the positional ones,
         with or without the five --lookup-chain fields; an older line has neither."""
-        e = SimpleNamespace()
+        e = SimpleNamespace(cache_reuse={})
         StrataEngine._parse_done(e, "DONE 5 12000 900.0 80.0 stop 3 4 0 7 9 0 0 0.0 12000 2 chunk=1536 "
                                     "experts_streamed=24576")
         self.assertEqual((e.last["chunk"], e.last["experts_streamed"], e.last["offloaded"]), (1536, 24576, 2))
@@ -4546,7 +4547,8 @@ class WebApp(unittest.TestCase):
                 self.assertFalse(props["models_autoload"])
             svc.shared = {}
             props = json.loads(self.get("/props")[2])
-            self.assertEqual(props["default_generation_settings"]["params"]["n_predict"], -1)
+            # KVMem's output-limit API uses 0 for unlimited, including /props.
+            self.assertEqual(props["default_generation_settings"]["params"]["n_predict"], 0)
             self.assertEqual(self.get("/props?model=not-loaded&autoload=true")[0], 404)
         finally:
             svc.engine.max_context, svc.vision, svc.sampling_defaults, svc.shared = previous
@@ -7637,10 +7639,14 @@ class VisionShutdown(unittest.TestCase):
                 def kill(self):
                     pass
 
+            log = io.StringIO()
+            v.spawn = ([], log, None)
             v.proc = Proc()
             v.close()
+            self.assertFalse(log.closed)
             self.assertTrue((d / "k.sve").exists())
             v.shutdown()
+            self.assertTrue(log.closed)
             self.assertFalse(d.exists())
 
 

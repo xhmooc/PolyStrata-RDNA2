@@ -12,6 +12,16 @@ from serve.frontend import ChatTemplate, OutputParser, openai_to_messages, parse
 from serve.server import ByteTokenizer, MockEngine, Service, StrataEngine  # noqa: E402
 
 SP = ST.SPACE
+
+class ManagedTurnBoundary(unittest.TestCase):
+    def test_query_and_existing_turn_boundary_travel_together(self):
+        from serve.kvmem import Prompt
+        engine=StrataEngine('missing-executable',['--kvmem-budget','2048'],lazy=True)
+        engine.turn_ids={42}
+        for span in ((2,3),(0,0)):
+            ids=Prompt([1,42,7,8,42,9,10],span)
+            fields=dict(part.split('=') for part in engine.turn_key(ids).split())
+            self.assertEqual(fields,dict(query_begin=str(span[0]),query_end=str(span[1]),canonical_end='-1',turn_at='4'))
 BYTES = ["<0x%02X>" % b for b in range(256)]
 TOKENS = ["<pad>", "<eos>", "<bos>", "<|turn>", "<turn|>", "\n", "\n\n", SP, "a", "b", "c", "ab", SP + "ab",
           SP + "c", "abc"] + BYTES

@@ -75,6 +75,9 @@ class ModelCardSampling(unittest.TestCase):
         self.assertEqual(model_card_sampling("qwen35moe", True)["presence_penalty"], 1.5)
         self.assertEqual(model_card_sampling("hy4flash", True), {"temperature": 0.9, "top_p": 1.0})
         self.assertEqual(model_card_sampling("hy4flash", False), {"temperature": 0.9, "top_p": 1.0})
+        self.assertEqual(model_card_sampling("inkling2_loop", True), {"temperature": 0.7, "top_p": 1.0, "top_k": 0})
+        self.assertEqual(model_card_sampling("inkling2_loop", False), {"temperature": 0.7, "top_p": 1.0, "top_k": 0})
+        self.assertEqual(model_card_sampling("inkling2", True), {"temperature": 0.7, "top_p": 1.0, "top_k": 0})
         self.assertEqual(model_card_sampling(None, True), {})
         self.assertEqual(model_card_sampling("unknown", False), {})
 
@@ -164,6 +167,25 @@ class ModelCardSampling(unittest.TestCase):
         k = self.keys(temperature=0)
         self.assertNotIn("temperature", k)
         self.assertNotIn("penalty_present", k)
+
+    def test_kvmem_mtp_detected_and_keeps_model_card_sampling(self):
+        # PolyStrata KVMem runs MTP drafts natively under sampling, so --kvmem-mtp / INFO mtp=1
+        # sets has_mtp=True for observability without forcing Qwen4 thinking back to greedy.
+        self.svc.model_arch = "qwen4exp"
+        self.svc.has_mtp = None
+        self.engine.spawn = ("strata-poly", ["--kvmem-budget", "4096", "--kvmem-mtp"])
+        self.engine.info = {"kvmem": 1, "mtp": 1}
+        try:
+            self.assertTrue(self.svc.has_mtp)
+            self.assertFalse(self.svc.mtp_forces_greedy())
+            k = self.keys()
+            self.assertIn("temperature=1.0", k)
+            self.assertIn("top_p=0.95", k)
+            self.assertIn("top_k=20", k)
+        finally:
+            self.engine.spawn = None
+            self.engine.info = {}
+            self.svc.has_mtp = False
 
     def test_request_asks_sampling(self):
         self.assertFalse(request_asks_sampling())

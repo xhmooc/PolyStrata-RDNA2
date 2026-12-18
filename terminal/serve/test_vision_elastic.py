@@ -485,6 +485,80 @@ class PolyElasticVision(unittest.TestCase):
         svc._vision_up()
         self.assertEqual(eng.calls, [2816])
 
+    def test_poly_exact_elastic_mib_tolerates_1mib_floor_rounding(self):
+        d = tempfile.mkdtemp()
+        vis = Vision({"exe": "gpu-reader", "mmproj": "m", "model": "t", "gpu": True,
+                      "cpu_exe": "cpu-reader", "elastic": True, "elastic_mib": 1536}, lazy=True)
+        started = []
+
+        def fake_start():
+            started.append(vis.spawn[0][0])
+            vis.proc = mock.Mock()
+            vis.proc.poll.return_value = None
+            vis.stopped = False
+
+        vis._start_reader = fake_start
+        vis.close = lambda: None
+        tok = ByteTokenizer()
+        eng = VramEngine(tok)
+        eng.loaded = True
+        eng.exe = "/e/strata-poly"
+        eng.info = {"vram_elastic": 1, "co_read": 0, "sessions": 1, "reserve_mib": 256}
+
+        def floor_vram(reserve_mib, timeout=120.0, device=None):
+            eng.calls.append(reserve_mib)
+            # 1791 MiB = 256 + 1535 (1 MiB integer truncation) with 990 experts still cached -> stays on GPU
+            return {"reserve_mib": reserve_mib or 256, "expert_slots": 990, "expert_cache_mib": 1817,
+                    "expert_cache_full_mib": 3553, "vram_free_mib": 1791}
+
+        eng.vram = floor_vram
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vis)
+        svc.free_vram_mib = lambda: 1791
+        svc._vision_up()
+        self.assertEqual([x.split("-")[0] for x in started], ["gpu"])
+        self.assertFalse(vis.on_cpu)
+        self.assertTrue(svc.vision_held)
+        self.assertEqual(eng.calls, [256 + 1536])
+
+    def test_poly_tight_reserve_falls_back_to_cpu_and_restores_experts(self):
+        d = tempfile.mkdtemp()
+        vis = Vision({"exe": "gpu-reader", "mmproj": "m", "model": "t", "gpu": True,
+                      "cpu_exe": "cpu-reader", "elastic": True}, lazy=True)
+        started = []
+
+        def fake_start():
+            started.append(vis.spawn[0][0])
+            vis.proc = mock.Mock()
+            vis.proc.poll.return_value = None
+            vis.stopped = False
+
+        vis._start_reader = fake_start
+        vis.close = lambda: None
+        tok = ByteTokenizer()
+        eng = VramEngine(tok)
+        eng.loaded = True
+        eng.exe = "/e/strata-poly"
+        eng.info = {"vram_elastic": 1, "co_read": 0, "sessions": 1, "reserve_mib": 2304}
+
+        def tight_vram(reserve_mib, timeout=120.0, device=None):
+            eng.calls.append(reserve_mib)
+            # Even after evicting all experts, only 3200 MiB total free -> 896 MiB above 2304 MiB reserve (< 1536 MiB need)
+            return {"reserve_mib": reserve_mib or 2304, "expert_slots": 0, "expert_cache_mib": 0,
+                    "expert_cache_full_mib": 3500, "vram_free_mib": 3200}
+
+        eng.vram = tight_vram
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vis)
+        svc.free_vram_mib = lambda: 3200
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            svc._vision_up()
+        self.assertEqual([x.split("-")[0] for x in started], ["cpu"])
+        self.assertTrue(vis.on_cpu)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(eng.calls, [2304 + 2048, None])
+        self.assertIn("above the 2304 MiB reserve", out.getvalue())
+        self.assertIn("this picture is read on the CPU", out.getvalue())
+
     def test_batch_idle_down_waits_and_vision_up_respects_cancel(self):
         import threading
         from serve.server import ClientGone

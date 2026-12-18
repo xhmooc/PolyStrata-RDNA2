@@ -896,7 +896,7 @@ __device__ __forceinline__ void choose_topk_digit(const int* bins, int target, i
     }
 }
 
-template <int PER>
+template <int PER, bool Segmented = false>
 __global__ void __launch_bounds__(TK_T)
 block_topk_reg_kernel(const float* score, int score_stride,
                       int32_t* sel_ids, int sel_cap, int32_t* sel_count,
@@ -909,7 +909,7 @@ block_topk_reg_kernel(const float* score, int score_stride,
 
     const int qi = blockIdx.x;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const long long p = (at ? at[0] : pos) + qi;
+    const long long p = Segmented ? at[2 * qi] : (at ? at[0] : pos) + qi;
     const int n_kv = (int) (p + 1);
     const int nv = n_kv / idx_block;
     const int n_tail = n_kv - nv * idx_block;
@@ -1579,6 +1579,24 @@ bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, in
     block_scores_bf16_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, st>>>(
         idx_q, idx_pool, score, score_stride, max_blocks, idx_block, (long long) pos, at, rows);
     checked_launch("q4_qsa_score_v2_bf16");
+    return true;
+}
+
+bool q4_qsa_topk_seg_v2(const float* score, int score_stride, int32_t* sel_ids, int sel_cap,
+                        int32_t* sel_count, int top_blocks, int idx_block, const long long* at,
+                        int rows, void* stream) {
+    // The segmented graph replays different lengths per slot. The stride
+    // bounds every row, including when dense and sparse rows share a launch.
+    if (select_v2_mode() <= 0 || rows <= 0 || !at || top_blocks <= 0 || idx_block <= 0 ||
+        score_stride <= 0 || score_stride > TK_T * TK_PER) return false;
+    if (score_stride <= TK_T * 12) {
+        launch_pdl(block_topk_reg_kernel<12, true>, dim3((unsigned) rows), dim3(TK_T), 0, cs(stream),
+                   score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, 0LL, at);
+    } else {
+        launch_pdl(block_topk_reg_kernel<TK_PER, true>, dim3((unsigned) rows), dim3(TK_T), 0, cs(stream),
+                   score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, 0LL, at);
+    }
+    checked_launch("q4_qsa_topk_seg_v2");
     return true;
 }
 

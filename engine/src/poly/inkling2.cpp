@@ -1,6 +1,9 @@
 // src/poly/inkling2.cpp - the layers of Inkling 2 with a looped core.  The reference for the math is llama.cpp's
 // inkling2 graph (src/models/inkling2.cpp and inkling2-loop.cpp).
 #include "inkling2.hpp"
+#ifdef STRATA_KVMEM
+#include "kvmem_capture.hpp"
+#endif
 
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
@@ -155,7 +158,10 @@ void Inkling2::load_geometry() {
     // the _rows kernels are the fused q/k/v and clips kernels HIP does not run (inkling2.cu: clips_hip())
     one_sequence(false, "on AMD");
 #endif
-    one_sequence(opt_.draft_model.empty(), "with --draft-model");
+#ifdef STRATA_KVMEM
+    if (!opt_.memory.budget)
+#endif
+        one_sequence(opt_.draft_model.empty(), "with --draft-model");
     // On several cards (--layer-split) a card runs a run of the layers, and the loop's (core_start_ to core_end_ - 1)
     // are on one card: next_layer() runs them again for a later pass.  Engine::open() starts no card inside them.
     // The drafter's three taps cross to the next card beside the residual streams (carry_rows(), carried()).
@@ -380,6 +386,15 @@ void Inkling2::load_geometry() {
             }
     if (!opt_.draft_model.empty()) ds_open();
     if (opt_.window == 0) opt_.window = has_draft() ? ds_block_ : 1;
+}
+
+static constexpr int kDsCacheSlack = 64;
+
+static int64_t ds_history(const Options& opt) {
+#ifdef STRATA_KVMEM
+    if (opt.memory.budget) return std::min<int64_t>(opt.max_context, opt.memory.budget);
+#endif
+    return opt.max_context;
 }
 
 // Lightweight SafeTensors reader for DFlash2 drafters (both strata-dflash2-q1 mix.safetensors and raw BF16
@@ -841,6 +856,15 @@ void Inkling2::ds_open() {
     }
     ds_.assign((size_t) layers, DsLayer{});
     for (int l = 0; l < layers; ++l) ds_[(size_t) l].swa = swa->items[(size_t) l].u != 0;
+#ifdef STRATA_KVMEM
+    if (opt_.memory.budget && std::any_of(ds_.begin(), ds_.end(), [](const DsLayer& layer) { return !layer.swa; })) {
+        const int64_t rows = ds_history(opt_) + kDsCacheSlack;
+        if (opt_.prompt_batch > rows)
+            throw std::invalid_argument("KVMem Inkling dSpark prefill batch (" + std::to_string(opt_.prompt_batch) +
+                                        ") exceeds the full-attention draft KV ring (" + std::to_string(rows) +
+                                        " rows); increase --kvmem-budget or reduce --prompt-batch");
+    }
+#endif
 }
 
 // DFlash2's weights and caches to VRAM, once (ds_load()'s counterpart for a file with a candidate selector).  Supports
@@ -850,6 +874,16 @@ void Inkling2::ds_load2() {
                    ff = (uint64_t) ds_ff_, R = (uint64_t) ds_rank_, V_unpad = (uint64_t) n_unpadded_,
                    K = (uint64_t) ds2_taps_, proj = 2 * K * (E / (uint64_t) ds2_group_);
     const size_t cell = kv * sizeof(uint16_t);
+    const int64_t history = ds_history(opt_);
+#ifdef STRATA_KVMEM
+    const bool bounded = opt_.memory.budget != 0;
+#else
+    constexpr bool bounded = false;
+#endif
+    if (ds_sequences_.empty()) {
+        ds_sequences_.resize(size_t(opt_.batch) + 1);
+        for (DsSequence& sequence : ds_sequences_) sequence.layers.resize(ds_.size());
+    }
     const bool q8_bf16 = ds2_quant_bf16_to_q8();
     const auto up_bytes = [&](const void* src, size_t bytes) {
         void* d = dmalloc(bytes, "the drafter");
@@ -928,13 +962,17 @@ void Inkling2::ds_load2() {
             L.f_proj = mat_bf16_or_q(p + "mlp_conv.kernel_projection.weight", E, proj);
             L.a_base = f32(p + "attention_conv.base_kernel", 2 * K * E);
             L.f_base = f32(p + "mlp_conv.base_kernel", 2 * K * E);
-            L.cap = L.swa ? (int64_t) ds_window_ + 64
-                          : L.keys ? (int64_t) opt_.max_context : (int64_t) opt_.max_context + 64;
-            if (!L.keys) L.keys = (uint16_t*) dmalloc((size_t) L.cap * cell, "the drafter's caches");
-            if (!L.vals) L.vals = (uint16_t*) dmalloc((size_t) L.cap * cell, "the drafter's caches");
-            if (L.swa) {
-                L.tags = (long long*) dmalloc((size_t) L.cap * sizeof(long long), "the drafter's caches");
-                ck(cudaMemset(L.tags, 0xff, (size_t) L.cap * sizeof(long long)), "the drafter's caches");
+            L.cap = bounded ? (L.swa ? int64_t(ds_window_) : history) + kDsCacheSlack
+                            : (L.swa ? (int64_t) ds_window_ + 64
+                                     : ds_sequences_[0].layers[l].keys ? (int64_t) opt_.max_context : (int64_t) opt_.max_context + 64);
+            for (DsSequence& sequence : ds_sequences_) {
+                DsCache& cache = sequence.layers[l];
+                if (!cache.keys) cache.keys = (uint16_t*) dmalloc((size_t) L.cap * cell, "the drafter's caches");
+                if (!cache.vals) cache.vals = (uint16_t*) dmalloc((size_t) L.cap * cell, "the drafter's caches");
+                if (L.swa || bounded) {
+                    cache.tags = (long long*) dmalloc((size_t) L.cap * sizeof(long long), "the drafter's caches");
+                    ck(cudaMemset(cache.tags, 0xff, (size_t) L.cap * sizeof(long long)), "the drafter's caches");
+                }
             }
         }
         ds2_fc_ = mat_bf16_or_q("fc.weight", 4 * E, E);
@@ -1010,13 +1048,17 @@ void Inkling2::ds_load2() {
             L.f_proj = mat(b + "ffn_conv_proj.weight", E, proj);
             L.a_base = f32_or_bf16(b + "attn_conv_base", E, 2 * K, true);
             L.f_base = f32_or_bf16(b + "ffn_conv_base", E, 2 * K, true);
-            L.cap = L.swa ? (int64_t) ds_window_ + 64
-                          : L.keys ? (int64_t) opt_.max_context : (int64_t) opt_.max_context + 64;
-            if (!L.keys) L.keys = (uint16_t*) dmalloc((size_t) L.cap * cell, "the drafter's caches");
-            if (!L.vals) L.vals = (uint16_t*) dmalloc((size_t) L.cap * cell, "the drafter's caches");
-            if (L.swa) {
-                L.tags = (long long*) dmalloc((size_t) L.cap * sizeof(long long), "the drafter's caches");
-                ck(cudaMemset(L.tags, 0xff, (size_t) L.cap * sizeof(long long)), "the drafter's caches");
+            L.cap = bounded ? (L.swa ? int64_t(ds_window_) : history) + kDsCacheSlack
+                            : (L.swa ? (int64_t) ds_window_ + 64
+                                     : ds_sequences_[0].layers[l].keys ? (int64_t) opt_.max_context : (int64_t) opt_.max_context + 64);
+            for (DsSequence& sequence : ds_sequences_) {
+                DsCache& cache = sequence.layers[l];
+                if (!cache.keys) cache.keys = (uint16_t*) dmalloc((size_t) L.cap * cell, "the drafter's caches");
+                if (!cache.vals) cache.vals = (uint16_t*) dmalloc((size_t) L.cap * cell, "the drafter's caches");
+                if (L.swa || bounded) {
+                    cache.tags = (long long*) dmalloc((size_t) L.cap * sizeof(long long), "the drafter's caches");
+                    ck(cudaMemset(cache.tags, 0xff, (size_t) L.cap * sizeof(long long)), "the drafter's caches");
+                }
             }
         }
         ds2_fc_ = mat("fc.weight", 4 * E, E);
@@ -1033,8 +1075,9 @@ void Inkling2::ds_load2() {
         ds2_prev_cb_ = cb_up("selector_predecessor.weight");
         ds2_succ_cb_ = cb_up("selector_successor.weight");
     }
+    if (bounded)
+        std::fprintf(stderr, "KVMEM_DSPARK_KV history=%lld slack=%d\n", (long long) history, kDsCacheSlack);
     ds_mask_ = (float*) dmalloc(E * 4, "the drafter");
-    ds_ring_ = (float*) dmalloc(E * 4, "the drafter");   // (set: ds_load() has run)
     ds_pick_ = (Likeliest*) dmalloc((size_t) ds_block_ * sizeof(Likeliest), "the drafter");
     ds_at_ = (long long*) dmalloc((2 * kDsRows + 1) * sizeof(long long), "the drafter");
     h_ds_row_ = (float*) hmalloc(E * 4, "pinned memory");
@@ -1075,6 +1118,7 @@ void Inkling2::ds_load2() {
         }
     }
     ds_load_single_sync();
+    ds_loaded_ = true;
 }
 
 void Inkling2::ds_load_single_sync() {
@@ -1113,6 +1157,9 @@ int Inkling2::draft_block_cap() const {
 }
 
 bool Inkling2::can_fuse_draft() const {
+#ifdef STRATA_KVMEM
+    if (memory_) return false;
+#endif
     return has_draft() && ds_tok_embd_.p != nullptr && (!ds2_ || ds2_mask_ready_) && !next_ && !prompt_scratch_;
 }
 
@@ -1146,6 +1193,16 @@ void Inkling2::ds_load() {
     const uint64_t E = (uint64_t) n_embd_, hq = (uint64_t) ds_heads_ * head_dim_, kv = (uint64_t) n_kv_ * head_dim_,
                    ff = (uint64_t) ds_ff_, R = (uint64_t) ds_rank_, V = (uint64_t) n_vocab_;
     const size_t cell = kv * sizeof(uint16_t);
+    const int64_t history = ds_history(opt_);
+#ifdef STRATA_KVMEM
+    const bool bounded = opt_.memory.budget != 0;
+#else
+    constexpr bool bounded = false;
+#endif
+    if (ds_sequences_.empty()) {
+        ds_sequences_.resize(size_t(opt_.batch) + 1);
+        for (DsSequence& sequence : ds_sequences_) sequence.layers.resize(ds_.size());
+    }
     for (size_t l = 0; l < ds_.size(); ++l) {
         DsLayer& L = ds_[l];
         const std::string b = "blk." + std::to_string(l) + ".";
@@ -1164,16 +1221,22 @@ void Inkling2::ds_load() {
         L.q_norm = f32(b + "attn_q_norm.weight", (uint64_t) head_dim_);
         L.k_norm = f32(b + "attn_k_norm.weight", (uint64_t) head_dim_);
         L.k_ctx_norm = f32(b + "attn_k_ctx_norm.weight", (uint64_t) head_dim_);
-        // a window layer's ring holds its window, a block and room past it; a full layer every position (in the
-        // growing caches alloc_caches() gave it, where it did)
-        L.cap = L.swa ? (int64_t) ds_window_ + 64 : L.keys ? (int64_t) opt_.max_context : (int64_t) opt_.max_context + 64;
-        if (!L.keys) L.keys = (uint16_t*) dmalloc((size_t) L.cap * cell, "the drafter's caches");
-        if (!L.vals) L.vals = (uint16_t*) dmalloc((size_t) L.cap * cell, "the drafter's caches");
-        if (L.swa) {   // a conversation taken up again from an earlier place finds later positions in the ring
-            L.tags = (long long*) dmalloc((size_t) L.cap * sizeof(long long), "the drafter's caches");
-            ck(cudaMemset(L.tags, 0xff, (size_t) L.cap * sizeof(long long)), "the drafter's caches");
+        // Keep room for provisional rows without overwriting any committed row the drafter may attend to.
+        L.cap = bounded ? (L.swa ? int64_t(ds_window_) : history) + kDsCacheSlack
+                        : (L.swa ? (int64_t) ds_window_ + 64
+                                 : ds_sequences_[0].layers[l].keys ? (int64_t) opt_.max_context : (int64_t) opt_.max_context + 64);
+        for (DsSequence& sequence : ds_sequences_) {
+            DsCache& cache = sequence.layers[l];
+            if (!cache.keys) cache.keys = (uint16_t*) dmalloc((size_t) L.cap * cell, "the drafter's caches");
+            if (!cache.vals) cache.vals = (uint16_t*) dmalloc((size_t) L.cap * cell, "the drafter's caches");
+            if (L.swa || bounded) {
+                cache.tags = (long long*) dmalloc((size_t) L.cap * sizeof(long long), "the drafter's caches");
+                ck(cudaMemset(cache.tags, 0xff, (size_t) L.cap * sizeof(long long)), "the drafter's caches");
+            }
         }
     }
+    if (bounded)
+        std::fprintf(stderr, "KVMEM_DSPARK_KV history=%lld slack=%d\n", (long long) history, kDsCacheSlack);
     {   // each mix's weights over the four features: old DSpark stores pre-softmax dspark_fuse.weight [4, 4]; new
         // ISTA-DASLab DSpark stores already-normalized blk.0..2.ctx_mix.weight [4] and markov_ctx_mix.weight [4].
         float al[16] = {};
@@ -1245,7 +1308,8 @@ void Inkling2::ds_load() {
     }
     ds_fold_ = Dev{dmalloc(V * (R / 32) * 34, "the drafter"), 8u, (int) R, (int) V};
     ds_fold_b_ = (float*) dmalloc(V * 4, "the drafter");
-    ds_ring_ = (float*) dmalloc((size_t) kDsRing * E * 4, "the drafter");
+    for (DsSequence& sequence : ds_sequences_)
+        sequence.ring = (float*) dmalloc((size_t) kDsRing * E * 4, "the drafter");
     ds_prev_ = (int32_t*) dmalloc(64, "the drafter");
     ds_pick_ = (Likeliest*) dmalloc((size_t) ds_block_ * sizeof(Likeliest), "the drafter");
     ds_at_ = (long long*) dmalloc((2 * kDsRows + 1) * sizeof(long long), "the drafter");
@@ -1297,6 +1361,7 @@ void Inkling2::ds_load() {
         ck(cudaStreamSynchronize(cs(st_)), "the drafter's screen");
     }
     ds_load_single_sync();
+    ds_loaded_ = true;
 }
 
 // The fold of the Markov head's output into the output matrix, made as the drafter loads: fold[v] = output[v] x
@@ -1351,7 +1416,11 @@ void Inkling2::ds_commit(int n) {
     }
     const size_t E = (size_t) n_embd_;
     output_rows(0, n, ds_tap_ + 3 * (size_t) buf_rows_ * E);
+#ifdef STRATA_KVMEM
+    const DsPos p{recording_ ? (memory_ ? at_ + 1 : at_) : nullptr, (long long) pos_};
+#else
     const DsPos p{recording_ ? at_ : nullptr, (long long) pos_};
+#endif
     DsMix m;
     m.tap = ds_tap_;
     m.tap_stride = (size_t) buf_rows_ * E;
@@ -1359,12 +1428,14 @@ void Inkling2::ds_commit(int n) {
     for (int l = 0; l < 3; ++l) m.norm[l] = ds_[(size_t) l].dflare;
     m.norm[3] = ds_mnorm_;
     m.out = ds_mix_;
-    m.ring = ds_ring_;
+    const DsSequence& sequence = ds_sequence();
+    m.ring = sequence.ring;
     m.ring_rows = kDsRing;
     m.pos = p;
     ds_mix(m, n_embd_, n, ds_eps_, st_);
     for (size_t l = 0; l < ds_.size(); ++l) {
         DsLayer& L = ds_[l];
+        const DsCache& cache = sequence.layers[l];
         lin(L.k_ctx, ds_mix_ + l * (size_t) n * E, ds_k_, n);
         lin(L.v_ctx, ds_mix_ + l * (size_t) n * E, ds_v_, n);
         // A layer's ring holds L.cap positions: of a call's rows the last L.cap are written, for a row's cell is also a
@@ -1373,8 +1444,8 @@ void Inkling2::ds_commit(int n) {
         DsPos ps = p;
         ps.pos0 += skip;
         const size_t kv = (size_t) n_kv_ * head_dim_;
-        ds_rope(ds_k_ + (size_t) skip * kv, n_kv_, n - skip, L.k_ctx_norm, ds_eps_, ds_theta_, ps, L.keys, L.cap,
-                ds_v_ + (size_t) skip * kv, L.vals, st_, L.tags);
+        ds_rope(ds_k_ + (size_t) skip * kv, n_kv_, n - skip, L.k_ctx_norm, ds_eps_, ds_theta_, ps, cache.keys, L.cap,
+                ds_v_ + (size_t) skip * kv, cache.vals, st_, cache.tags);
     }
 }
 
@@ -1383,7 +1454,12 @@ void Inkling2::ds_commit(int n) {
 void Inkling2::ds_commit2(int n) {
     const size_t E = (size_t) n_embd_;
     output_rows(0, n, ds_tap_ + 3 * (size_t) buf_rows_ * E);
+#ifdef STRATA_KVMEM
+    const DsPos p{recording_ ? (memory_ ? at_ + 1 : at_) : nullptr, (long long) pos_};
+#else
     const DsPos p{recording_ ? at_ : nullptr, (long long) pos_};
+#endif
+    const DsSequence& sequence = ds_sequence();
     ds2_cat(ds_tap_, (size_t) buf_rows_ * E, n_embd_, n, ds2_cat_, st_);
     lin(ds2_fc_, ds2_cat_, ds_mix_, n);
     rms_norm(ds_mix_, ds2_enc_norm_, ds2_enc_, n_embd_, n, ds_eps_, st_);
@@ -1391,6 +1467,7 @@ void Inkling2::ds_commit2(int n) {
     if (reuse_q8) kernels::native_quantize_q8_1(ds2_enc_, ds_yq_, n_embd_ * n, 1, st_);
     for (size_t l = 0; l < ds_.size(); ++l) {
         DsLayer& L = ds_[l];
+        const DsCache& cache = sequence.layers[l];
         const void* xq = reuse_q8 ? ds_yq_ : nullptr;
 #if defined(STRATA_GPU_METAL)
         {
@@ -1405,8 +1482,8 @@ void Inkling2::ds_commit2(int n) {
         DsPos ps = p;
         ps.pos0 += skip;
         const size_t kv = (size_t) n_kv_ * head_dim_;
-        ds_rope(ds_k_ + (size_t) skip * kv, n_kv_, n - skip, L.k_ctx_norm, ds_eps_, ds_theta_, ps, L.keys, L.cap,
-                ds_v_ + (size_t) skip * kv, L.vals, st_, L.tags);
+        ds_rope(ds_k_ + (size_t) skip * kv, n_kv_, n - skip, L.k_ctx_norm, ds_eps_, ds_theta_, ps, cache.keys, L.cap,
+                ds_v_ + (size_t) skip * kv, cache.vals, st_, cache.tags);
     }
 }
 
@@ -1432,7 +1509,18 @@ void Inkling2::ds_block2(int nb, bool from_gpu) {
     const auto is_q = [](const Dev& w) {
         return w.type != kTypeF32 && w.type != kTypeBF16 && kernels::native_mmvq_supported((int) w.type);
     };
-    for (DsLayer& L : ds_) {
+    const DsSequence& sequence = ds_sequence();
+    for (size_t l = 0; l < ds_.size(); ++l) {
+        DsLayer& L = ds_[l];
+        const DsCache& cache = sequence.layers[l];
+        int window = L.swa ? ds_window_ - 1 : 0;
+        if (!L.swa && cache.tags) window = int(L.cap - kDsCacheSlack);
+#ifdef STRATA_KVMEM
+        if (memory_ && sequence.context_begin != 0) {
+            const int fresh = int(pos_ - sequence.context_begin);
+            window = window ? std::min(window, fresh) : fresh;
+        }
+#endif
         rms_norm(ds_x_, L.attn_norm, ds_y_, n_embd_, nb, ds_eps_, st_);
         lin(L.a_proj, ds_y_, ds2_dyn_, nb);
         conv(ds_y_, L.a_base, 0, nullptr, ds2_cv_);
@@ -1462,11 +1550,11 @@ void Inkling2::ds_block2(int nb, bool from_gpu) {
         {
             gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
             ds_rope(ds_q_, ds_heads_, nb, L.q_norm, ds_eps_, ds_theta_, p, nullptr, 0, nullptr, nullptr, st_);
-            ds_rope(ds_k_, n_kv_, nb, L.k_norm, ds_eps_, ds_theta_, p, L.keys, L.cap, ds_v_, L.vals, st_, L.tags);
+            ds_rope(ds_k_, n_kv_, nb, L.k_norm, ds_eps_, ds_theta_, p, cache.keys, L.cap, ds_v_, cache.vals, st_, cache.tags);
         }
         const bool wo_q = is_q(L.wo);
         // a context key is seen by a row if its distance is under the window: the first row's span is one key shorter
-        ds_attend_q8(ds_q_, L.keys, L.vals, L.tags, L.cap, p, L.swa ? ds_window_ - 1 : 0, nb, ds_heads_, n_kv_, scale,
+        ds_attend_q8(ds_q_, cache.keys, cache.vals, cache.tags, L.cap, p, window, nb, ds_heads_, n_kv_, scale,
                      ds_part_, ds_att_, st_, wo_q ? ds_gq_ : nullptr);
         lin(L.wo, ds_att_, ds_y_, nb, wo_q ? ds_gq_ : nullptr);
 #else
@@ -1488,11 +1576,11 @@ void Inkling2::ds_block2(int nb, bool from_gpu) {
             lin(L.wq, ds2_cv_, ds_q_, nb, qkv_xq);
             lin_pair(L.wk, L.wv, ds2_cv_, ds_k_, ds_v_, nb, qkv_xq);
         }
-        ds_rope_qkv(ds_q_, ds_k_, ds_v_, ds_heads_, n_kv_, nb, L.q_norm, L.k_norm, ds_eps_, ds_theta_, p, L.keys,
-                    L.vals, L.cap, L.tags, st_);
+        ds_rope_qkv(ds_q_, ds_k_, ds_v_, ds_heads_, n_kv_, nb, L.q_norm, L.k_norm, ds_eps_, ds_theta_, p, cache.keys,
+                    cache.vals, L.cap, cache.tags, st_);
         const bool wo_q = is_q(L.wo);
         // a context key is seen by a row if its distance is under the window: the first row's span is one key shorter
-        ds_attend(ds_q_, L.keys, L.vals, L.tags, L.cap, p, L.swa ? ds_window_ - 1 : 0, nb, ds_heads_, n_kv_, scale,
+        ds_attend(ds_q_, cache.keys, cache.vals, cache.tags, L.cap, p, window, nb, ds_heads_, n_kv_, scale,
                   ds_part_, ds_att_, st_, wo_q ? ds_gq_ : nullptr);
         lin(L.wo, ds_att_, ds_y_, nb, wo_q ? ds_gq_ : nullptr);
 #endif
@@ -1557,7 +1645,16 @@ void Inkling2::guess_block(int32_t token) {
     const int cap = draft_block_cap();
     const int nb = (int) std::min<int64_t>({(int64_t) cap, (int64_t) opt_.window, opt_.max_context - pos_});
     if (!has_draft() || nb < 2 || pos_ < 1) return;
+#ifdef STRATA_KVMEM
+    // A target checkpoint has no DSpark features. Wait for the first fresh feature row.
+    const int64_t context_begin = ds_sequence().context_begin;
+    if (memory_ && pos_ <= context_begin) return;
+    const bool full_draft_context = !memory_ || context_begin == 0;
+    if (!memory_) cover(pos_ + nb);
+#else
+    constexpr bool full_draft_context = true;
     cover(pos_ + nb);
+#endif
     if (ds2_ && !ds2_mask_ready_) {   // DFlash2's mask row: the mask token's embedding, normed as an input's is
         input(ds2_mask_id_, -1, h_ds_row_);
         ck(cudaMemcpyAsync(ds_y_, h_ds_row_, (size_t) n_embd_ * 4, cudaMemcpyHostToDevice, cs(st_)), "the drafter");
@@ -1570,7 +1667,8 @@ void Inkling2::guess_block(int32_t token) {
     h_ds_at_[2 * kDsRows] = token;
     // (unrecorded where the card has no VRAM for the recording: instantiate(), graph_room())
     // (the recording holds the few tokens' scratch)
-    if (opt_.graphs && !prompt_scratch_ && (ds_graph_[nb] || (rec_off_ == 0 && !rec_short_))) {
+    if (opt_.graphs && !prompt_scratch_ && full_draft_context && bound() == 0 &&
+        (ds_graph_[nb] || (rec_off_ == 0 && !rec_short_))) {
         void*& g = ds_graph_[nb];
         if (!g) {
             cudaGraph_t graph = nullptr;
@@ -1654,10 +1752,22 @@ void Inkling2::ds_block(int nb, bool from_gpu) {
     }
     rms_norm(ds_y_, fp(tok_norm_), ds_x_, n_embd_, 1, rms_eps_, st_);
     const DsPos p{ds_at_, 0};
-    ds_block_in(ds_x_, ds_mask_, n_embd_, nb, p, ds_at_ + 2 * kDsRows, ds_state_, ds_rank_, ds_prev_, ds_ring_,
+    const DsSequence& sequence = ds_sequence();
+    ds_block_in(ds_x_, ds_mask_, n_embd_, nb, p, ds_at_ + 2 * kDsRows, ds_state_, ds_rank_, ds_prev_, sequence.ring,
                 kDsRing, ds_frc_, st_, ds_mask_multi_);
     const float scale = 1.f / std::sqrt((float) head_dim_);
     const bool screen = ds_head_sc_ != nullptr;
+    const auto ds_layer_window = [&](const DsLayer& L, const DsCache& cache) {
+        int window = L.swa ? ds_window_ : 0;
+        if (!L.swa && cache.tags) window = int(L.cap - kDsCacheSlack);
+#ifdef STRATA_KVMEM
+        if (memory_ && sequence.context_begin != 0) {
+            const int fresh = int(pos_ - sequence.context_begin);
+            window = window ? std::min(window, fresh) : fresh;
+        }
+#endif
+        return window;
+    };
 #if defined(STRATA_GPU_METAL)
     if (!ds_.empty()) {
         const float* x0[1] = {ds_x_};
@@ -1668,6 +1778,8 @@ void Inkling2::ds_block(int nb, bool from_gpu) {
     }
     for (size_t l = 0; l < ds_.size(); ++l) {
         DsLayer& L = ds_[l];
+        const DsCache& cache = sequence.layers[l];
+        const int window = ds_layer_window(L, cache);
         if (nb >= 2 && L.wq.type == L.wk.type && L.wq.type == L.wv.type && L.wq.scale == 1.0f &&
             L.wk.scale == 1.0f && L.wv.scale == 1.0f) {
             kernels::NativeMmvqMany m{};
@@ -1690,9 +1802,9 @@ void Inkling2::ds_block(int nb, bool from_gpu) {
         {
             gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
             ds_rope(ds_q_, ds_heads_, nb, L.q_norm, ds_eps_, ds_theta_, p, nullptr, 0, nullptr, nullptr, st_);
-            ds_rope(ds_k_, n_kv_, nb, L.k_norm, ds_eps_, ds_theta_, p, L.keys, L.cap, ds_v_, L.vals, st_, L.tags);
+            ds_rope(ds_k_, n_kv_, nb, L.k_norm, ds_eps_, ds_theta_, p, cache.keys, L.cap, ds_v_, cache.vals, st_, cache.tags);
         }
-        ds_attend_q8(ds_q_, L.keys, L.vals, L.tags, L.cap, p, L.swa ? ds_window_ : 0, nb, ds_heads_, n_kv_, scale,
+        ds_attend_q8(ds_q_, cache.keys, cache.vals, cache.tags, L.cap, p, window, nb, ds_heads_, n_kv_, scale,
                      ds_part_, ds_att_, st_, ds_gq_);
         lin(L.wo, ds_att_, ds_y_, nb, ds_gq_);
         ink_add_norm_q8_rows(ds_x_, ds_y_, L.ffn_norm, ds_y_, ds_yq_, n_embd_, nb, ds_eps_, st_);
@@ -1735,6 +1847,8 @@ void Inkling2::ds_block(int nb, bool from_gpu) {
     }
     for (size_t l = 0; l < ds_.size(); ++l) {
         DsLayer& L = ds_[l];
+        const DsCache& cache = sequence.layers[l];
+        const int window = ds_layer_window(L, cache);
         if (ds_fuse_ok) {
             bool qkv_done = false;
             if (nb >= 2 && nb <= 8 && L.wq.scale == 1.0f && L.wk.scale == 1.0f && L.wv.scale == 1.0f) {
@@ -1753,9 +1867,9 @@ void Inkling2::ds_block(int nb, bool from_gpu) {
                 lin(L.wq, ds_h_, ds_q_, nb, ds_yq_);
                 lin_pair(L.wk, L.wv, ds_h_, ds_k_, ds_v_, nb, ds_yq_);
             }
-            ds_rope_qkv(ds_q_, ds_k_, ds_v_, ds_heads_, n_kv_, nb, L.q_norm, L.k_norm, ds_eps_, ds_theta_, p, L.keys,
-                        L.vals, L.cap, L.tags, st_);
-            ds_attend(ds_q_, L.keys, L.vals, L.tags, L.cap, p, L.swa ? ds_window_ : 0, nb, ds_heads_, n_kv_, scale,
+            ds_rope_qkv(ds_q_, ds_k_, ds_v_, ds_heads_, n_kv_, nb, L.q_norm, L.k_norm, ds_eps_, ds_theta_, p, cache.keys,
+                        cache.vals, L.cap, cache.tags, st_);
+            ds_attend(ds_q_, cache.keys, cache.vals, cache.tags, L.cap, p, window, nb, ds_heads_, n_kv_, scale,
                       ds_part_, ds_att_, st_, ds_gq_);
             lin(L.wo, ds_att_, ds_y_, nb, ds_gq_);
             kernels::native_add_rms_norm_q8_1(ds_x_, ds_y_, L.ffn_norm, ds_h_, ds_yq_, n_embd_, nb, ds_eps_,
@@ -1785,8 +1899,8 @@ void Inkling2::ds_block(int nb, bool from_gpu) {
         lin_pair(L.wk, L.wv, ds_y_, ds_k_, ds_v_, nb, ds_yq_);
         // a window layer's context is the window before the block, a full one's every position; and the block
         ds_rope(ds_q_, ds_heads_, nb, L.q_norm, ds_eps_, ds_theta_, p, nullptr, 0, nullptr, nullptr, st_);
-        ds_rope(ds_k_, n_kv_, nb, L.k_norm, ds_eps_, ds_theta_, p, L.keys, L.cap, ds_v_, L.vals, st_, L.tags);
-        ds_attend(ds_q_, L.keys, L.vals, L.tags, L.cap, p, L.swa ? ds_window_ : 0, nb, ds_heads_, n_kv_, scale,
+        ds_rope(ds_k_, n_kv_, nb, L.k_norm, ds_eps_, ds_theta_, p, cache.keys, L.cap, ds_v_, cache.vals, st_, cache.tags);
+        ds_attend(ds_q_, cache.keys, cache.vals, cache.tags, L.cap, p, window, nb, ds_heads_, n_kv_, scale,
                   ds_part_, ds_att_, st_);
         lin(L.wo, ds_att_, ds_y_, nb);
         axpy(ds_y_, 1.f, ds_x_, nb * n_embd_, true, st_);
@@ -2062,19 +2176,179 @@ void Inkling2::alloc_caches() {
     // caches (cover()): sized for the whole context from the start, they took 128 MiB at 32K and 512 MiB at 128K
     // that the expert cache did without.  The rows a block writes stay inside the context (guess_block()'s nb), so
     // max_context rows hold them.  Skip on non-last split cards (where ds_load() never runs), with --kv-resident,
-    // and when max_context is small enough that VMM piece granularity would exceed a plain allocation.
+    // under KVMem (where ds_load() bounds the drafter's ring), and when max_context is small enough that VMM piece
+    // granularity would exceed a plain allocation.
     const bool is_last = end_ < 0 || end_ >= n_layer_;
     const size_t ds_cell = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
-    if (is_last && vmm_ && opt_.kv_grow && opt_.kv_resident <= 0 &&
+#ifdef STRATA_KVMEM
+    const bool ds_vmm_grow = !opt_.memory.budget;
+#else
+    constexpr bool ds_vmm_grow = true;
+#endif
+    if (ds_vmm_grow && is_last && vmm_ && opt_.kv_grow && opt_.kv_resident <= 0 &&
         (size_t) opt_.max_context * ds_cell >= 2 * grain_) {
-        for (DsLayer& L : ds_)
-            if (!L.swa) {
-                L.keys = (uint16_t*) kv_alloc(ds_cell, 1);
-                L.vals = (uint16_t*) kv_alloc(ds_cell, 1);
+        if (ds_sequences_.empty()) {
+            ds_sequences_.resize(size_t(opt_.batch) + 1);
+            for (DsSequence& sequence : ds_sequences_) sequence.layers.resize(ds_.size());
+        }
+        for (size_t l = 0; l < ds_.size(); ++l)
+            if (!ds_[l].swa) {
+                ds_sequences_[0].layers[l].keys = (uint16_t*) kv_alloc(ds_cell, 1);
+                ds_sequences_[0].layers[l].vals = (uint16_t*) kv_alloc(ds_cell, 1);
             }
     }
 #endif
 }
+
+#ifdef STRATA_KVMEM
+void Inkling2::init_memory() {
+    if (head_dim_ != 128 || n_rel_ != 16 || n_head_ != 3 * n_kv_)
+        throw std::runtime_error("KVMem Inkling 2 requires the Mini attention geometry");
+    std::vector<KvmemPlane> planes;
+    for (size_t i = 0; i < slots_.size(); ++i) {
+        Slot& slot = slots_[i];
+        if (blocks_[size_t(slot.il)].swa) continue;
+        slot.memory_plane = int(planes.size());
+        planes.push_back({uint32_t(i), slot.keys, slot.vals});
+    }
+    if (memory_) {
+        memory_->rebind(std::move(planes));
+        return;
+    }
+    memory_planes_ = int(planes.size());
+    memory_ = std::make_shared<KvmemMemory>(*this, std::move(planes), n_head_, n_kv_, head_dim_);
+    if (!memory_pages_) {
+        const size_t block = opt_.memory.block_tokens;
+        memory_groups_ = int((size_t(read_rows_) + block - 1) / block + 1);
+        memory_page_stride_ = int((size_t(cache_capacity()) + block - 1) / block);
+        const size_t samples = (size_t(cache_capacity()) + 31) / 32 + 8;
+        const size_t sums = size_t(memory_planes_) * (size_t(memory_groups_) * n_kv_ + n_head_) * head_dim_;
+        memory_pages_ = static_cast<int64_t*>(dmalloc(size_t(memory_page_stride_)*sizeof(int64_t), "Inkling logical page positions"));
+        memory_config_ = static_cast<int64_t*>(dmalloc(7*sizeof(int64_t), "Inkling attention capture coordinates"));
+        memory_samples_ = static_cast<int32_t*>(dmalloc(samples*sizeof(int32_t), "Inkling attention sample rows"));
+        memory_sums_ = static_cast<float*>(dmalloc(sums*sizeof(float), "Inkling attention statistics"));
+        memory_packed_ = static_cast<float*>(dmalloc(sums*sizeof(float), "Inkling packed statistics"));
+        h_memory_packed_ = static_cast<float*>(hmalloc(sums*sizeof(float), "Inkling attention statistics staging"));
+        const size_t samples_size = samples * size_t(memory_page_stride_) * sizeof(float);
+        memory_mass_ = static_cast<float*>(dmalloc(samples_size, "Inkling attention feedback"));
+        h_memory_mass_ = static_cast<float*>(hmalloc(samples_size, "Inkling attention feedback staging"));
+        if (has_draft()) {
+            const size_t bytes = size_t(memory_planes_) * opt_.window * n_kv_ * head_dim_ * sizeof(float);
+            memory_window_keys_ = static_cast<float*>(dmalloc(bytes, "Inkling speculative keys"));
+            h_memory_window_keys_ = static_cast<float*>(hmalloc(bytes, "Inkling speculative keys staging"));
+        }
+        memory_uploaded_pages_.clear();
+        memory_uploaded_config_[6] = -1;
+    }
+}
+
+void Inkling2::clear_memory_capture() {
+    if (pos_ == 0 && !ds_sequences_.empty()) ds_sequence().context_begin = 0;
+    memory_capture_staged_ = false;
+    const size_t sums = size_t(memory_planes_) * (size_t(memory_groups_) * n_kv_ + n_head_) * head_dim_;
+    ck(cudaMemsetAsync(memory_sums_, 0, sums*sizeof(float), cs(st_)), "clear Inkling statistics");
+}
+
+void Inkling2::prepare_memory_capture(const int32_t* tokens, int n) {
+    memory_->prepare_capture(tokens, n);
+    const auto& pages = memory_->capture_pages();
+    if (pages != memory_uploaded_pages_) {
+        ck(cudaMemcpyAsync(memory_pages_, pages.data(), pages.size()*sizeof(uint64_t), cudaMemcpyHostToDevice, cs(st_)),
+           "Inkling logical page positions");
+        memory_uploaded_pages_ = pages;
+    }
+    const auto& samples = memory_->capture_samples();
+    if (!samples.empty()) {
+        ck(cudaMemcpyAsync(memory_samples_, samples.data(), samples.size()*sizeof(uint32_t), cudaMemcpyHostToDevice, cs(st_)),
+           "Inkling attention sample rows");
+        ck(cudaMemsetAsync(memory_mass_, 0, samples.size()*size_t(memory_page_stride_)*sizeof(float), cs(st_)),
+           "clear Inkling attention feedback");
+    }
+    if (memory_->capture_query() && !h_memory_query_rows_) {
+        const auto count = size_t(memory_planes_) * opt_.memory.query_max_tokens * n_head_ * head_dim_;
+        h_memory_query_rows_ = static_cast<float*>(hmalloc(count*sizeof(float), "Inkling Query rows"));
+    }
+    memory_capture_call(pos_, n);
+}
+
+void Inkling2::memory_capture_call(int64_t first, int n) {
+    const auto& samples = memory_->capture_samples();
+    const int64_t local = first - memory_->capture_begin();
+    const auto lo = std::lower_bound(samples.begin(), samples.end(), uint32_t(std::max<int64_t>(0, local)));
+    const auto hi = std::lower_bound(lo, samples.end(), uint32_t(std::max<int64_t>(0, local+n)));
+    memory_sample_count_ = memory_reaccept_ ? 0 : int(hi - lo);
+    const std::array<int64_t, 7> config = {first, memory_->compact_position(first), memory_->capture_begin(),
+        int64_t(memory_->capture_map().size()), int64_t(memory_->capture_pages().size()), lo-samples.begin(),
+        memory_sample_count_};
+    // An empty graph replay never reads the rest of the configuration.
+    if (!config[6] && !memory_uploaded_config_[6]) return;
+    if (config != memory_uploaded_config_) {
+        kvmem_capture_config(memory_config_, config.data(), st_);
+        memory_uploaded_config_ = config;
+    }
+}
+
+void Inkling2::stage_memory_capture(int n) {
+    const int block = int(opt_.memory.block_tokens);
+    const int groups = int((memory_batch_start_ % block + n + block-1) / block);
+    const int key_width = n_kv_ * head_dim_, query_width = n_head_ * head_dim_;
+    const size_t packed_keys = size_t(memory_planes_) * groups * key_width;
+    kvmem_pack_key_sums(memory_sums_, memory_packed_, key_width, groups, memory_planes_, memory_groups_, st_);
+    if (memory_->capture_query()) {
+        const size_t sums_bytes = size_t(memory_planes_) * query_width * sizeof(float);
+        const auto* sums = memory_sums_ + size_t(memory_planes_) * memory_groups_ * key_width;
+        ck(cudaMemcpyAsync(h_memory_packed_+packed_keys, sums, sums_bytes, cudaMemcpyDeviceToHost, cs(st_)),
+           "Inkling Query statistics");
+    }
+    ck(cudaMemcpyAsync(h_memory_packed_, memory_packed_, packed_keys*sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+       "Inkling key statistics");
+    if (!memory_->capture_samples().empty()) {
+        const size_t bytes = memory_->capture_pages().size()*sizeof(float);
+        const size_t pitch = size_t(memory_page_stride_)*sizeof(float);
+        ck(cudaMemcpy2DAsync(h_memory_mass_, pitch, memory_mass_, pitch, bytes,
+            memory_->capture_samples().size(), cudaMemcpyDeviceToHost, cs(st_)), "Inkling attention feedback");
+    }
+    memory_capture_staged_ = true;
+}
+
+void Inkling2::commit_memory_capture(int n) {
+    if (!memory_capture_staged_) {
+        stage_memory_capture(n);
+        ck(cudaStreamSynchronize(cs(st_)), "Inkling accepted statistics");
+    }
+    const int block = int(opt_.memory.block_tokens);
+    const int groups = int((memory_batch_start_ % block + n + block-1) / block);
+    const size_t key_stride = size_t(groups) * n_kv_ * head_dim_;
+    const bool query = memory_->capture_query();
+    memory_->accept_capture(n, h_memory_mass_, uint32_t(memory_page_stride_));
+    memory_->commit(n, h_memory_packed_, key_stride, query ? h_memory_packed_ + memory_planes_*key_stride : nullptr,
+        query ? h_memory_query_rows_ : nullptr, size_t(opt_.memory.query_max_tokens) * n_head_ * head_dim_);
+}
+
+void Inkling2::commit_memory_window(int n) {
+    if (memory_->try_commit_window(n, memory_window_keys_, uint32_t(opt_.window))) return;
+    const int block = int(opt_.memory.block_tokens);
+    const int offset = int(memory_batch_start_ % block);
+    const int groups = (offset + n + block - 1) / block;
+    const size_t width = size_t(n_kv_) * head_dim_;
+    const size_t pitch = size_t(opt_.window) * width * sizeof(float);
+    ck(cudaMemcpy2DAsync(h_memory_window_keys_, pitch, memory_window_keys_, pitch, n * width * sizeof(float),
+                         memory_planes_, cudaMemcpyDeviceToHost, cs(st_)), "Inkling accepted window keys");
+    // Stage the initial verification pass's feedback. Only its accepted row prefix will be published.
+    stage_memory_capture(n);
+    ck(cudaStreamSynchronize(cs(st_)), "Inkling accepted window");
+    std::fill_n(h_memory_packed_, size_t(memory_planes_) * groups * width, 0.f);
+    for (int plane = 0; plane < memory_planes_; ++plane) {
+        for (int row = 0; row < n; ++row) {
+            const size_t group = (offset + row) / block;
+            float* sum = h_memory_packed_ + (size_t(plane) * groups + group) * width;
+            const float* key = h_memory_window_keys_ + (size_t(plane) * opt_.window + row) * width;
+            for (size_t dim = 0; dim < width; ++dim) sum[dim] += key[dim];
+        }
+    }
+    commit_memory_capture(n);
+}
+#endif
 
 // Per-token buffers hold buf_rows_ tokens, row after row.
 void Inkling2::assign_scratch() {
@@ -2189,7 +2463,7 @@ void Inkling2::assign_scratch() {
                 ds2_ptki_ = (int32_t*) fbuf(B * kDs2TopKSplits * 16);
                 ds2_ptkv_ = fbuf(B * kDs2TopKSplits * 16);
             }
-            if (!ds_ring_ && scratch_) ds_load();
+            if (!ds_loaded_ && scratch_) ds_load();
         }
     }
     if (!side_) {
@@ -2827,6 +3101,10 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
             if (visit == ds_visit_[k]) copy_rows(r_, ds_tap_ + (size_t) k * buf_rows_ * n_embd_, n);
     }
     Slot& S = slots_[(size_t) slot_of(il, pass_of(il))];
+#ifdef STRATA_KVMEM
+    // The grouped read is layer-major. Bind sample coordinates for this call, not the entire read.
+    if (memory_ && !B.swa && !recording_) memory_capture_call(pos_, n);
+#endif
     const size_t ne = (size_t) n * n_embd_;
     const int kv = n_kv_ * head_dim_, hq = n_head_ * head_dim_;
     // step()'s rows (rows_of_), each a token of its own sequence: what reads or writes a sequence's states, caches or
@@ -2993,6 +3271,12 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
     }
     const float alpha = B.swa ? 0.f : log_alpha_;
     const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the tokens' positions from what at_ holds
+#ifdef STRATA_KVMEM
+    const bool managed = bool(memory_);
+#else
+    constexpr bool managed = false;
+#endif
+    const int64_t physical = managed && !B.swa ? cache_position() : pos_;
     // one launch for all of it, the same bits (step()'s rows: a launch a row; load_geometry() takes no other heads)
     if ((n == 1 || per_row) && head_dim_ <= 128 && n_rel_ <= 128) {
 #if defined(STRATA_GPU_METAL)
@@ -3022,6 +3306,8 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
             c.vals = s.vals;
             c.at = at ? at + 2 * i : nullptr;
             c.pos = per_row ? rows_of_[i].pos : pos_;
+            c.managed_positions = managed;
+            c.cache_pos = physical;
             c.qk_thr = qk_clip_;
             c.rel_thr = rel_clip_;
             c.alpha = alpha;
@@ -3073,6 +3359,8 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         c.vals = S.vals;
         c.at = at;
         c.pos = pos_;
+        c.managed_positions = managed;
+        c.cache_pos = physical;
         c.qk_thr = qk_clip_;
         c.rel_thr = rel_clip_;
         c.alpha = alpha;
@@ -3121,6 +3409,8 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         c.eps = rms_eps_;
         c.pos = pos_;
         c.at = at;
+        c.managed_positions = managed;
+        c.cache_pos = physical;
         c.rows = n;
         c.cache[1] = S.keys;   // and the keys and values to their caches
         c.cache[2] = S.vals;
@@ -3140,9 +3430,15 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
     a.out = att_;
     a.score = score_;
     a.score_n = score_n_;
-    a.pos = pos_;
-    a.at = at;
-    a.room = at ? room(n) : 0;
+    a.pos = physical;
+    a.at = managed && B.swa && at ? at + 1 : at;
+    a.room = at ? (managed && B.swa ? std::min<int64_t>(window_, opt_.max_context) : room(n)) : 0;
+#ifdef STRATA_KVMEM
+    if (memory_ && !B.swa) {
+        a.page_starts = memory_pages_;
+        a.page_tokens = int(opt_.memory.block_tokens);
+    }
+#endif
     a.rows = n;
     a.n_head = n_head_;
     a.n_kv = n_kv_;
@@ -3348,6 +3644,8 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         bias.table = fp(B.rel_bias);
         bias.n_rel = n_rel_;
         bias.extent = B.extent;
+        bias.page_starts = a.page_starts;
+        bias.page_tokens = a.page_tokens;
         ck(cudaMemsetAsync(zeros_, 0, (size_t) n_head_ * sizeof(float), cs(st_)), "attention");
         // a Q8_0 cache: a row's codes, then its scales (Kvq8::ss), the products reading rows dequantized into kvw_
         const size_t row = kv_row(), codes = (size_t) n_kv_ * head_dim_;
@@ -3356,7 +3654,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
                          : Kvq8{};
         };
         uint16_t* kw = kvq8_ ? (uint16_t*) kvw_ : nullptr;
-        attend_batch(blas_, q_, kvq8_ ? nullptr : S.keys, kvq8_ ? nullptr : S.vals, pos_, n, score_, score_n_, awork_,
+        attend_batch(blas_, q_, kvq8_ ? nullptr : S.keys, kvq8_ ? nullptr : S.vals, a.pos, n, score_, score_n_, awork_,
                      att_, head_dim_, n_head_, n_kv_, a.scale, st_, a.window, a.ring, false, q8(S.keys), q8(S.vals),
                      kw, kw ? kw + kvw_halves_ : nullptr, kvw_halves_, zeros_, nullptr, &bias);
         ink_mul_sigmoid(att_, gate_, (size_t) n * hq, st_);
@@ -3367,6 +3665,38 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         }
         ink_attend(a, st_);
     }
+#ifdef STRATA_KVMEM
+    if (memory_ && !B.swa) {
+        const int block = int(opt_.memory.block_tokens);
+        const size_t key_plane = size_t(S.memory_plane) * memory_groups_ * kv;
+        if (memory_window_) {
+            const size_t row = size_t(S.memory_plane) * opt_.window + size_t(pos_ - memory_batch_start_);
+            ck(cudaMemcpyAsync(memory_window_keys_ + row * kv, k_, size_t(n) * kv * sizeof(float),
+                               cudaMemcpyDeviceToDevice, cs(st_)), "Inkling speculative keys");
+        } else {
+            kvmem_key_sums(k_, memory_sums_ + key_plane, kv, n, pos_, memory_batch_start_, memory_groups_, block,
+                           st_, at ? at + 1 : nullptr);
+        }
+        if (memory_->capture_query()) {
+            // Engine::run bypasses recording while a Query probe captures rows.
+            const int lo = memory_->query_first(pos_, n), hi = memory_->query_last(pos_, n);
+            if (hi > lo) {
+                float* sum = memory_sums_ + size_t(memory_planes_) * memory_groups_ * kv + size_t(S.memory_plane)*hq;
+                kvmem_query_sum(q_, sum, hq, lo, hi, st_);
+                const size_t row = size_t(S.memory_plane) * opt_.memory.query_max_tokens +
+                                   size_t(memory_->query_offset(pos_ + lo));
+                ck(cudaMemcpyAsync(h_memory_query_rows_+row*hq, q_+size_t(lo)*hq,
+                    size_t(hi-lo)*hq*sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "Inkling Query capture");
+            }
+        }
+        const int samples = recording_ ? n : memory_sample_count_;
+        if (samples > 0)
+            kvmem_inkling_page_mass(q_, S.keys, rr_, fp(B.rel_bias), B.extent, memory_pages_, n_head_, n_kv_,
+                samples, memory_config_, memory_samples_, memory_mass_, memory_page_stride_, memory_planes_, block,
+                st_, score_, score_n_,
+                kv8_ ? InklingKvMode::Fp8 : kvq8_ ? InklingKvMode::Q8_0 : InklingKvMode::F16);
+    }
+#endif
     lin(B.wo, att_, aoraw_, n, att_q8 ? xqo_ : nullptr);
     // the first layer of a block starts a new stream from the attention's output; the one it had joins the mixes
 #if defined(STRATA_GPU_METAL)
@@ -4107,6 +4437,9 @@ void Inkling2::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
 }
 
 void Inkling2::load_extra(const uint8_t* src, int64_t pos) {
+#ifdef STRATA_KVMEM
+    if (memory_ && !ds_sequences_.empty()) ds_sequence().context_begin = pos;
+#endif
     const size_t row = kv_row();
     for (const Slot& s : slots_) {
         if (!blocks_[(size_t) s.il].swa) continue;
@@ -4165,12 +4498,18 @@ void Inkling2::load_card_rows(const uint8_t* src, int64_t from, int64_t count, i
 #if !defined(STRATA_GPU_METAL)
     // The drafter's full layers' rows are not saved with a conversation: those of the rows brought back may be VRAM
     // the expert cache had (cover() maps it again), whose bytes can read as NaN halves.  Zeros, as fresh VRAM had.
-    for (const DsLayer& L : ds_)
-        if (!L.swa && L.keys && L.vals && n > 0) {
-            const size_t cell = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
-            for (uint16_t* c : {L.keys, L.vals})
-                ck(cudaMemsetAsync((uint8_t*) c + (size_t) first * cell, 0, (size_t) n * cell, cs(st_)), "load rows");
+    if (!ds_sequences_.empty()) {
+        const DsSequence& seq = ds_sequence();
+        for (size_t l = 0; l < ds_.size(); ++l) {
+            const DsLayer& L = ds_[l];
+            const DsCache& cache = seq.layers[l];
+            if (!L.swa && cache.keys && cache.vals && !cache.tags && n > 0) {
+                const size_t cell = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
+                for (uint16_t* c : {cache.keys, cache.vals})
+                    ck(cudaMemsetAsync((uint8_t*) c + (size_t) first * cell, 0, (size_t) n * cell, cs(st_)), "load rows");
+            }
         }
+    }
 #endif
     ck(cudaStreamSynchronize(cs(st_)), "load rows");
     if (n == 0) return;

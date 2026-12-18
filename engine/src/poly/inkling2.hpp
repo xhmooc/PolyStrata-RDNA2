@@ -28,7 +28,7 @@ public:
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
-    // pictures (inkling2_pictures.cpp): a picture's rows go in a call of their own, and skip the token norm
+    // pictures (inkling2_pictures.cpp): a picture's rows go in calls of their own, and skip the token norm
     bool sees() const override { return true; }
     int64_t whole(int64_t at, int64_t m) const override;
     bool can_fuse_draft() const override;
@@ -113,6 +113,15 @@ protected:
     void slots_moved() override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     void moe_shared(const Layer& L, int il, int n) override;
+#ifdef STRATA_KVMEM
+    void init_memory() override;
+    void clear_memory_capture() override;
+    void prepare_memory_capture(const int32_t* tokens, int n) override;
+    void memory_capture_call(int64_t first, int n) override;
+    void stage_memory_capture(int n) override;
+    void commit_memory_capture(int n) override;
+    void commit_memory_window(int n) override;
+#endif
 
 private:
     static constexpr int kCtrl = 4;     ///< a looped layer's controllers: Q, K, V and the FFN
@@ -147,7 +156,22 @@ private:
         uint16_t* keys = nullptr;   ///< fp16, n_kv * head_dim a row: a row a position, or a window layer's ring
         uint16_t* vals = nullptr;
         float* past = nullptr;      ///< the convolutions' last inputs: K, V, the attention's output, the FFN's
+#ifdef STRATA_KVMEM
+        int memory_plane = -1;
+#endif
     };
+#ifdef STRATA_KVMEM
+    int memory_planes_ = 0, memory_groups_ = 0, memory_page_stride_ = 0;
+    int64_t *memory_pages_ = nullptr, *memory_config_ = nullptr;
+    int32_t* memory_samples_ = nullptr;
+    std::vector<uint64_t> memory_uploaded_pages_;
+    std::array<int64_t, 7> memory_uploaded_config_{};
+    float *memory_sums_ = nullptr, *memory_packed_ = nullptr, *memory_mass_ = nullptr;
+    float *h_memory_packed_ = nullptr, *h_memory_query_rows_ = nullptr, *h_memory_mass_ = nullptr;
+    float *memory_window_keys_ = nullptr, *h_memory_window_keys_ = nullptr;
+    int memory_sample_count_ = 0;
+    bool memory_capture_staged_ = false;
+#endif
 
     int slot_of(int il, int pass) const {
         return pass == 0 ? il : n_layer_ + (pass - 1) * (core_end_ - core_start_) + (il - core_start_);
@@ -276,14 +300,23 @@ private:
         const float *attn_norm = nullptr, *ffn_norm = nullptr, *dflare = nullptr, *q_norm = nullptr,
                     *k_norm = nullptr, *k_ctx_norm = nullptr;
         bool swa = false;
-        uint16_t *keys = nullptr, *vals = nullptr;   ///< fp16, n_kv * head_dim a cell, position p at cell p % cap
-        long long* tags = nullptr;   ///< a window layer's: the position each cell holds (-1: none)
         int64_t cap = 0;
         // DFlash2's (ds2_): the two-tap dynamic convolutions around the attention and the MLP: a [2][taps][n_embd]
         // base and the projection of the layer's normed input to the [2][taps][groups] dynamic part
         Dev a_proj, f_proj;
         const float *a_base = nullptr, *f_base = nullptr;
     };
+    struct DsCache {
+        uint16_t *keys = nullptr, *vals = nullptr;   ///< fp16, n_kv * head_dim a cell, position p at cell p % cap
+        long long* tags = nullptr;                   ///< position each ring cell holds (-1: none)
+    };
+    struct DsSequence {
+        std::vector<DsCache> layers;
+        float* ring = nullptr;
+        int64_t context_begin = 0;
+    };
+    DsSequence& ds_sequence() { return ds_sequences_[size_t(bound())]; }
+    const DsSequence& ds_sequence() const { return ds_sequences_[size_t(bound())]; }
     // DFlash2 (--draft-model of an incoai/Inkling-2-Mini-DFlash2 GGUF or strata-dflash2-q1 safetensors: a `dflash`
     // drafter with a candidate selector instead of the Markov head): the same layers and caches and the same four
     // features, fused by one matrix, with convolutions around each layer's work and a selector that walks the top 16
@@ -305,17 +338,19 @@ private:
     int32_t* ds2_tki_ = nullptr;
     int32_t* ds2_ptki_ = nullptr;   ///< ds2_topk()'s per-split candidates
     float* ds2_ptkv_ = nullptr;
-    static constexpr int kDsRing = 16;  ///< positions whose Markov-head context ds_ring_ keeps
+    static constexpr int kDsRing = 16;  ///< positions whose Markov-head context the ring keeps
     static constexpr int kDsRows = 8;    ///< a block's rows at most
     std::unique_ptr<Shards> ds_file_;
     std::unique_ptr<DsSafeTensors> ds_st_;
     std::vector<DsLayer> ds_;
+    std::vector<DsSequence> ds_sequences_;
+    bool ds_loaded_ = false;
     int ds_block_ = 0, ds_window_ = 0, ds_ff_ = 0, ds_rank_ = 0, ds_visit_[3] = {};
     bool ds2_screen_ = false;   ///< the DFlash2 head scored from the 2-bit copies, the best rows exactly (ds2_screen_topk())
     int ds_heads_ = 0;   ///< the drafter's query heads (its own: 32 for Inkling 2 Mini DFlash2, the target's 24 differ)
     float ds_theta_ = 0, ds_eps_ = 0, ds_cap_ = 0;
     float *ds_alpha_ = nullptr, *ds_mask_ = nullptr, *ds_norm_ = nullptr, *ds_mnorm_ = nullptr, *ds_jb_ = nullptr,
-          *ds_ob_ = nullptr, *ds_wt_ = nullptr, *ds_fold_b_ = nullptr, *ds_ring_ = nullptr, *h_ds_row_ = nullptr;
+          *ds_ob_ = nullptr, *ds_wt_ = nullptr, *ds_fold_b_ = nullptr, *h_ds_row_ = nullptr;
     uint16_t* ds_w1_ = nullptr;   ///< the Markov head's token rows, BF16 [vocabulary][rank]
     Dev ds_wsp_, ds_wh_, ds_wf_, ds_fold_;
     // the screen of the pick (ds_screen()): 2-bit copies of the output matrix's rows and the fold's, where the output

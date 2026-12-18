@@ -337,11 +337,12 @@ struct MetaValue {
     MetaType elem = MetaType::U32; // arrays
     uint64_t count = 0;
     std::vector<MetaValue> items;
+    std::map<std::string, int32_t> token_ids; // indexed <...> special tokens for large vocab arrays
     bool is_num() const { return type != MetaType::STRING && type != MetaType::ARRAY; }
     double num() const { return (type == MetaType::F32 || type == MetaType::F64) ? f : (double)u; }
 };
 
-inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
+inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0, bool index_special_tokens = false) {
     if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
     MetaValue v;
     v.type = t;
@@ -393,6 +394,10 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
         v.items.reserve((size_t)std::min<uint64_t>(v.count, keep));
         for (uint64_t i = 0; i < v.count; ++i) {
             MetaValue e = read_value(c, v.elem, depth + 1);
+            if (index_special_tokens && v.elem == MetaType::STRING &&
+                e.s.size() >= 3 && e.s.front() == '<' && e.s.back() == '>') {
+                v.token_ids.emplace(e.s, (int32_t) i);
+            }
             if (i < keep) v.items.push_back(std::move(e)); // keep full per-layer numeric arrays; sample huge arrays
         }
         break;
@@ -510,7 +515,8 @@ private:
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string key = c.str();
             MetaType t = (MetaType)c.read<uint32_t>();
-            meta_.emplace(std::move(key), read_value(c, t));
+            const bool index_tokens = (key == "tokenizer.ggml.tokens");
+            meta_.emplace(std::move(key), read_value(c, t, 0, index_tokens));
         }
         tensors_.reserve((size_t)n_tensors);
         // GGUF has no index to arbitrate between two tensors of one name: find() is first-match, so a

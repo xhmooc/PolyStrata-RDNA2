@@ -1509,6 +1509,7 @@ class StrataEngine:
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    inkling_model = False                # set by the service from the model's tokenizer
     turn_ids = frozenset()               # Service: the tokens that open a chat turn (turn_key()); survives restart()
     effort_tail_ids: tuple[int, ...] = ()   # Service: trailing effort turn header after <|im_start|> (turn_key()); survives restart()
     # Service: the tokens the engine itself ends a reply on (its default --eos-ids); survives restart().  A slot request
@@ -1554,6 +1555,66 @@ class StrataEngine:
     DECODE_QUANTUM_DEFAULT = 64          # tokens per time-slice when max_active_decode caps active slots (0 = turn-boundary only)
     SLICE_MIN_TAIL = 8                   # do not BSTOP-yield a slot with <= this many tokens left before max_new
 
+    @property
+    def cache_reuse(self):
+        if self.batch:
+            tl = self.__dict__.setdefault('_tl', threading.local())
+            if not hasattr(tl, 'cache_reuse'): tl.cache_reuse = {}
+            return tl.cache_reuse
+        return self.__dict__.get('_cache_reuse', {})
+
+    @cache_reuse.setter
+    def cache_reuse(self, value):
+        if self.batch:
+            self.__dict__.setdefault('_tl', threading.local()).cache_reuse = value
+        else:
+            self.__dict__['_cache_reuse'] = value
+
+    @property
+    def prefill_progress(self):
+        if getattr(self, 'batch', 0):
+            tl = self.__dict__.setdefault('_tl', threading.local())
+            return getattr(tl, 'prefill_progress', None)
+        return self.__dict__.get('_prefill_progress')
+
+    @prefill_progress.setter
+    def prefill_progress(self, value):
+        if getattr(self, 'batch', 0):
+            self.__dict__.setdefault('_tl', threading.local()).prefill_progress = value
+        else:
+            self.__dict__['_prefill_progress'] = value
+
+    def _record_prefill_progress(self, *, processed=None, total=None, elapsed_ms=None, rate=None, reused=None,
+                                 compute_ms=None, kvmem_ms=None):
+        current = dict(self.prefill_progress or {})
+        if processed is not None:
+            current['processed'] = int(processed)
+        if total is not None:
+            current['total'] = int(total)
+        if elapsed_ms is not None and not isinstance(elapsed_ms, bool) and math.isfinite(elapsed_ms):
+            current['elapsed_ms'] = float(elapsed_ms)
+        if rate is not None and not isinstance(rate, bool) and math.isfinite(rate):
+            current['rate'] = float(rate)
+        if reused is not None:
+            current['reused'] = int(reused)
+        if compute_ms is not None and not isinstance(compute_ms, bool) and math.isfinite(compute_ms) and compute_ms >= 0:
+            current['compute_ms'] = float(compute_ms)
+        if kvmem_ms is not None and not isinstance(kvmem_ms, bool) and math.isfinite(kvmem_ms) and kvmem_ms >= 0:
+            current['kvmem_ms'] = float(kvmem_ms)
+        self.prefill_progress = current
+
+    def _parse_cache_reuse(self, line):
+        observation = {}
+        for token in line.split()[1:]:
+            key, separator, value = token.partition('=')
+            if separator and key in ('planned_cached_tokens', 'actual_cached_tokens', 'cache_semantics_revision') and value.isdigit():
+                observation[key] = int(value)
+            elif separator and key == 'cache_source':
+                observation[key] = value if value in ('own','shared','miss') else None
+            elif separator and key == 'restore_path':
+                observation[key] = value if value in ('continuation','snapshot','miss') else None
+        if all(key in observation for key in ('planned_cached_tokens','actual_cached_tokens','cache_source')) and not self.cache_reuse:
+            self.cache_reuse = observation
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
                  retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None,
@@ -1596,6 +1657,8 @@ class StrataEngine:
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
+        self.progress_compute_ms = None
+        self.progress_kvmem_ms = None
         self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
         self.silent_note = None
         self.last_err = None
@@ -1859,6 +1922,16 @@ class StrataEngine:
                     log.flush()
                 except (OSError, ValueError):          # a closed/full log must not prevent EOF publication
                     pass
+            # Dynamic expert/workspace facts arrive during generation as well as at startup.
+            if line.startswith("INFO "):
+                facts = {}
+                for item in line.split()[1:]:
+                    key, separator, value = item.partition("=")
+                    if separator:
+                        facts[key] = int(value) if value.lstrip("-").isdigit() else value
+                if self.proc is proc:
+                    self.info.update(facts)
+                continue
             # checked before batch routing: a fatal line is never a slot's own
             if line.startswith(FATAL_PREFIXES):
                 # release_gpu_waits invalidates the verifier, even if the native
@@ -2154,11 +2227,25 @@ class StrataEngine:
             self.last.update(offloaded=int(f[15]))
         for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
             key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
-            if eq and key in ("chunk", "experts_streamed"):
+            if eq and key in ("chunk", "experts_streamed", "planned_cached_tokens", "actual_cached_tokens", "cache_semantics_revision"):
                 try:
                     self.last[key] = int(value)
                 except ValueError:
                     pass
+            elif eq and key in ("prefill_compute_ms", "kvmem_ms", "kvmem_restore_ms",
+                                "kvmem_paging_ms", "kvmem_checkpoint_ms", "kvmem_recall_ms"):
+                try:
+                    num = float(value)
+                    if math.isfinite(num) and num >= 0:
+                        self.last[key] = num
+                except ValueError:
+                    pass
+            elif eq and key == "cache_source":
+                self.last[key] = value if value in ("own","shared","miss") else None
+            elif eq and key == "restore_path":
+                self.last[key] = value if value in ("continuation","snapshot","miss") else None
+        if not self.cache_reuse and all(key in self.last for key in ('planned_cached_tokens', 'actual_cached_tokens', 'cache_source')):
+            self.cache_reuse = {key:self.last[key] for key in ('planned_cached_tokens','actual_cached_tokens','cache_source','cache_semantics_revision','restore_path') if key in self.last}
 
     @contextlib.contextmanager
     def _exclusive_control(self):
@@ -2353,11 +2440,39 @@ class StrataEngine:
             return f" cvec={int(on)}"
         return " cvec=0" if (CVEC_STATE["loaded"] and not CVEC_STATE["enabled"]) else ""
 
-    def turn_key(self, ids) -> str:
+    def turn_key(self, ids, continuation=False) -> str:
         """`turn_at=POS`: where the prompt's last turn begins (its last token of turn_ids).  strata-poly keeps a
         checkpoint there, which the chat's next request goes on from; the Qwen3.8 engine skips the key and finds the
         place itself.  With `effort_tail_ids` ("effort_position": "end"), a trailing effort system turn right before
         the assistant turn stays outside the checkpoint so changing reasoning effort keeps the cached conversation."""
+        from serve import kvmem
+        if kvmem.enabled(self):
+            span = (0,0) if continuation else getattr(ids, "kvmem_query", None)
+            if span is None or not (span==(0,0) or 0<=span[0]<span[1]<=len(ids)):
+                raise ValueError("KVMem requires the frontend's exact user-query span")
+            at = next((i for i in range(len(ids)-1,0,-1) if ids[i] in self.turn_ids),None)
+            owner = getattr(ids, "kvmem_owner", "")
+            key = " cache_owner=" + owner.encode().hex() if owner else ""
+            canonical = getattr(ids, "kvmem_canonical_end", -1)
+            if type(canonical) is not int or not 0 < canonical <= len(ids):canonical = -1
+            anchor = "" if continuation or span == (0, 0) or getattr(ids, "kvmem_user_anchor", True) else " user_anchor=0"
+            anchor_spans = ""
+            if not continuation:
+                raw_spans = getattr(ids, "kvmem_user_anchor_spans", ())
+                valid_spans = []
+                limit = span[0] if span != (0, 0) else len(ids)
+                prev_end = 0
+                for item in raw_spans or ():
+                    if not (isinstance(item, (tuple, list)) and len(item) == 2
+                            and type(item[0]) is int and type(item[1]) is int):
+                        continue
+                    ab, ae = max(item[0], prev_end), min(item[1], limit)
+                    if 0 <= ab < ae <= len(ids):
+                        valid_spans.append((ab, ae))
+                        prev_end = ae
+                if valid_spans:
+                    anchor_spans = " user_anchors=" + ",".join(f"{ab}:{ae}" for ab, ae in valid_spans)
+            return f" query_begin={span[0]} query_end={span[1]} canonical_end={canonical}" + (f" turn_at={at}" if at is not None else "") + anchor + anchor_spans + key
         at = next((i for i in range(len(ids) - 1, 0, -1) if ids[i] in self.turn_ids), None)
         tail = getattr(self, "effort_tail_ids", ())
         if at is not None and at > 0 and tail:
@@ -2617,6 +2732,31 @@ class StrataEngine:
                     self.progress = (int(f[1]), int(f[2]))
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                    pp_compute_ms = pp_kvmem_ms = None
+                    for tok in f[5:]:
+                        k, eq, v = tok.partition("=")
+                        if not eq:
+                            continue
+                        try:
+                            num = float(v)
+                        except ValueError:
+                            continue
+                        if not math.isfinite(num) or num < 0:
+                            continue
+                        if k == "compute_ms":
+                            pp_compute_ms = num
+                        elif k == "kvmem_ms":
+                            pp_kvmem_ms = num
+                    self.progress_compute_ms = pp_compute_ms
+                    self.progress_kvmem_ms = pp_kvmem_ms
+                    self._record_prefill_progress(
+                        processed=int(f[1]),
+                        total=int(f[2]),
+                        elapsed_ms=self.progress_ms,
+                        rate=self.prefill_tok_s_mean,
+                        compute_ms=pp_compute_ms,
+                        kvmem_ms=pp_kvmem_ms,
+                    )
                 if not stopped and cancel.is_set():
                     # #879: a Stop during the prompt read went out only after the first token (or after 10 s of
                     # silence, which a stream of PP lines never allows): the engine read the whole prompt first
@@ -2625,9 +2765,16 @@ class StrataEngine:
                 yield None
             elif line.startswith("RESUME "):          # #4636: the reused prefix (the Monitor's Context gauge); read only there
                 try:
-                    self.reused = int(line.split()[1])
+                    reused_n = int(line.split()[1])
+                    self.reused = reused_n
+                    record = getattr(self, "_record_prefill_progress", None)
+                    if record is not None:
+                        record(reused=reused_n)
                 except (IndexError, ValueError):
                     pass
+            elif line.startswith("CACHE_REUSE "):
+                self._parse_cache_reuse(line)
+                yield None  # Publish native reuse before waiting for PP/tokens.
             elif line.startswith("DONE"):
                 self._parse_done(line)
                 self._last_done = line
@@ -2683,6 +2830,8 @@ class StrataEngine:
             if line is None:
                 return None
             end = time.monotonic() + wait_s                  # any line is progress
+            if line.startswith("CACHE_REUSE "):
+                self._parse_cache_reuse(line)
             if line.startswith("DONE"):
                 self._parse_done(line)
             if line.startswith(until) or line.startswith("ERR"):
@@ -2691,6 +2840,8 @@ class StrataEngine:
 
     def _apply_bdone(self, f: list[str]) -> None:
         """BDONE counts the admission token too, but its clock starts after the admission's DONE."""
+        if len(f)>=4 and f[3]=="error":
+            raise ValueError("KVMem batch request failed; see the worker log")
         if len(f) >= 5 and isinstance(self.last, dict):
             admission_ms = self.last.get("decode_ms")
             self.last = {**self.last, "finish": f[3],
@@ -3142,11 +3293,16 @@ class StrataEngine:
     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
 
+    @property
+    def pin_parallel_slots(self) -> bool:
+        # Keep the accepted compact view when another managed Inkling request arrives.
+        return self.inkling_model and (self.info or {}).get("kvmem") in (1, "1")
+
     def _may_go_solo(self, left: int, times: int, embeddings) -> bool:
         """A request decoding in a slot that is alone now (no other slot busy, nobody waiting) goes back to the solo
         path with its MTP drafts: the engine continues it from the slot's sessions (its slot cache; INFO
         slot_cache=1).  STRATA_PARALLEL_SOLO=0 keeps it in the slot."""
-        if (embeddings or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or
+        if (self.pin_parallel_slots or embeddings or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or
                 not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0"):
             return False
         if self.slot_read and self._several_chats():        # its next turn is read in this slot: it stays
@@ -3240,6 +3396,8 @@ class StrataEngine:
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
+        self.progress_compute_ms = self.progress_kvmem_ms = None
+        self.prefill_progress = None
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         keys0 = self.sampling_keys(
@@ -3256,6 +3414,8 @@ class StrataEngine:
         want_lp = top_logprobs(sampling or {}) is not None
         if want_lp:
             cancel._strata_lp_lines = LPLines(cancel)
+        from serve import kvmem
+        managed=kvmem.enabled(self)
         out: list[int] = []
         pending: list[int] = []
         began, first_at = time.time(), None     # the request's own clocks: a slot's live view shows them in every leg
@@ -3271,12 +3431,23 @@ class StrataEngine:
             """The budget's hold counts what this pass still has: a leg that starts after `out` tokens of it holds the rest (at least one);
             once </think> is in `out` the hold is over and no key goes."""
             if isinstance(hold, tuple) and len(hold) == 2 and hold[0] > 0 and hold[1] >= 0 and hold[1] not in out:
-                return keys0 + f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
-            return keys0
+                keys = keys0 + f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
+            else:
+                keys = keys0
+            return keys + (self.turn_key(ids, continuation=managed_continuation) if managed else "")
+        managed_continuation = False
         orig_len = len(prompt)  # a leg that continues (prompt + what it generated) names where the reply began: pen_from, the penalty window's start
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
+        reuse_metadata0 = {}
+        self.cache_reuse = {}
+        batch_mtp = managed and (self.info or {}).get("batch_mtp") in (1, "1")
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path / quantum yield
         carried_last = None  # last dict already folded into `carry` (avoids double-counting if cancelled while paused)
+
+        def save_leg(leg):
+            nonlocal carried_last
+            carry_leg(carry, leg)
+            carried_last = leg
         yielded_legs = []    # prompt reads that gave way before producing output
         bin_ok = self._can_bin_tok()
         prompt_bytes = self._encode_bin_tokens(prompt) if bin_ok else None
@@ -3345,7 +3516,7 @@ class StrataEngine:
                         alone = not any(self.slot_busy) and self.waiting == 0
                 else:
                     alone = False
-                if alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt)):
+                if not self.pin_parallel_slots and alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt)):
                     pf = self.pen_from_key(orig_len, len(prompt))
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
@@ -3421,8 +3592,8 @@ class StrataEngine:
                             return                          # ("hold": the budget's cut: the caller wraps up or asks for more)
                         if reused0 is None:
                             reused0 = (self.last or {}).get("reused")
-                        carry_leg(carry, self.last)         # #1869: the solo leg's figures; the slot's admission (a copy of
-                        carried_last = self.last
+                            reuse_metadata0 = {k:self.last[k] for k in ("planned_cached_tokens", "actual_cached_tokens", "cache_source", "cache_semantics_revision", "restore_path") if k in self.last}
+                        save_leg(self.last)         # #1869: the solo leg's figures; the slot's admission (a copy of
                                                             # the held prefix: prompt_read 1) and BDONE replace them
                         prompt = list(ids) + out            # promoted: it continues in a batch slot from here
                         if bin_ok:
@@ -3433,6 +3604,7 @@ class StrataEngine:
                             else:
                                 prompt_bytes = self._encode_bin_tokens(prompt)
                             cancel._strata_prompt_bytes = prompt_bytes
+                        managed_continuation = True
                 while True:
                     if slot is None:
                         # a free slot (they free themselves at BDONE, which needs no control lines): the one that holds
@@ -3610,7 +3782,7 @@ class StrataEngine:
 
                     def ask():        # as give_way above, for the slot this admission reads into
                         nonlocal asked
-                        if (not asked and not embeddings and yields < self.YIELDS_MAX and
+                        if (not self.pin_parallel_slots and not asked and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
                             self._send_for(born, f"BYIELD {slot}")
                             asked = True
@@ -3798,10 +3970,11 @@ class StrataEngine:
                                 and not (out and out[-1] in self.eos_ids)):
                             # Yielded our decode quantum to a waiting resident slot: retain this slot's KV cache
                             # (stay in slot_claims / slot_busy) and rejoin the FIFO decode_waiters tail.
-                            carry_leg(carry, self.last)
-                            carried_last = self.last
+                            save_leg(self.last)
                             if reused0 is None:
                                 reused0 = (self.last or {}).get("reused")
+                                if isinstance(self.last, dict):
+                                    reuse_metadata0 = {k: self.last[k] for k in ("planned_cached_tokens", "actual_cached_tokens", "cache_source", "cache_semantics_revision", "restore_path") if k in self.last}
                             prompt, left = list(ids) + out, int(max_new) - len(out)
                             gen0 = len(out)                      # guard (a): reset gen0 before next quantum leg
                             if bin_ok:
@@ -3819,8 +3992,7 @@ class StrataEngine:
                                 and not (out and out[-1] in self.eos_ids)):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
                             # last token are in them) and decodes with MTP drafts again
-                            carry_leg(carry, self.last)         # #1869: the solo path's DONE replaces these figures
-                            carried_last = self.last
+                            save_leg(self.last)         # #1869: the solo path's DONE replaces these figures
                             self.slot_live[slot] = None
                             self.slot_used[slot] = time.time()
                             with self.slot_cv:
@@ -3831,10 +4003,12 @@ class StrataEngine:
                             slot, gen0 = None, None
                             if reused0 is None:
                                 reused0 = (self.last or {}).get("reused")
+                                reuse_metadata0 = {k:self.last[k] for k in ("planned_cached_tokens", "actual_cached_tokens", "cache_source", "cache_semantics_revision", "restore_path") if k in self.last}
                             prompt, left = list(ids) + out, int(max_new) - len(out)
                             if bin_ok:
                                 prompt_bytes = self._encode_bin_tokens(prompt)
                                 cancel._strata_prompt_bytes = prompt_bytes
+                            managed_continuation = True
                             solo_again += 1
                             btrace("back to the solo path")
                             break
@@ -3876,7 +4050,13 @@ class StrataEngine:
                     cvec_gate_handled = True            # quarantine's thread will call done exactly once
                 holding, handed = False, True
             bdone_in = False
-            if phase == "slot" and slot is not None and out and out[-1] in self.eos_ids and self.gen == born:
+            # A managed batch verification also finishes the slot at a native
+            # thinking fence. The consumer can close on its last BT, before
+            # reading the adjacent BDONE. Account for that leg in this request.
+            at_hold = (batch_mtp
+                       and getattr(self, "can_hold_batch", False) and isinstance(hold, tuple) and len(hold) == 2
+                       and len(out) == hold[0] and hold[1] not in out)
+            if phase == "slot" and slot is not None and out and (out[-1] in self.eos_ids or at_hold) and self.gen == born:
                 bd = self._bdone_after_eos(slot, q=sq[slot])    # (#1869) the slot's figures, not the admission's
                 if bd is not None:
                     self._apply_bdone(bd.split())
@@ -3893,6 +4073,8 @@ class StrataEngine:
             earlier_reads = yielded_legs[:-1] if ended_on_yield else yielded_legs
             if earlier_reads and isinstance(self.last, dict):
                 self.last = prefill_leg_stats(earlier_reads, self.last, len(ids))
+            if reuse_metadata0 and isinstance(self.last, dict):
+                self.last = {**self.last, **reuse_metadata0}
             if holding:
                 self.ctl.release()
             if admit_wait:
@@ -4087,6 +4269,9 @@ class StrataEngine:
 
     def _generate_solo(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
         self.progress, self.progress_ms, self.reused = None, 0, 0
+        self.progress_compute_ms = self.progress_kvmem_ms = None
+        self.prefill_progress = None
+        self.cache_reuse = {}
         self.prefill_tok_s_mean = None
         lines_q, wlock, stop_line = self.lines, getattr(self, "wlock", None), "STOP\n"
         proc0 = self.proc                # the engine this request runs on (#5573: its STOP goes to it, never to a successor)
@@ -4218,6 +4403,31 @@ class StrataEngine:
                         self.progress = (int(f[1]), int(f[2]))             # prompt progress, one per chunk: also a heartbeat (the
                         self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                        pp_compute_ms = pp_kvmem_ms = None
+                        for tok in f[5:]:
+                            k, eq, v = tok.partition("=")
+                            if not eq:
+                                continue
+                            try:
+                                num = float(v)
+                            except ValueError:
+                                continue
+                            if not math.isfinite(num) or num < 0:
+                                continue
+                            if k == "compute_ms":
+                                pp_compute_ms = num
+                            elif k == "kvmem_ms":
+                                pp_kvmem_ms = num
+                        self.progress_compute_ms = pp_compute_ms
+                        self.progress_kvmem_ms = pp_kvmem_ms
+                        self._record_prefill_progress(
+                            processed=int(f[1]),
+                            total=int(f[2]),
+                            elapsed_ms=self.progress_ms,
+                            rate=self.prefill_tok_s_mean,
+                            compute_ms=pp_compute_ms,
+                            kvmem_ms=pp_kvmem_ms,
+                        )
                         rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
                         read_to = int(f[1])
                         if silence > 0 and rate > 0 and chunk > 0:   # #481: the next chunk, as long as this one
@@ -4227,9 +4437,13 @@ class StrataEngine:
                     yield None
                 elif line.startswith("RESUME "):          # the reused tokens: the first chunk starts after them
                     try:
-                        read_to = self.reused = int(line.split()[1])
+                        reused_n = int(line.split()[1])
+                        read_to = self.reused = reused_n
+                        self._record_prefill_progress(reused=reused_n)
                     except (IndexError, ValueError):
                         pass
+                elif line.startswith("CACHE_REUSE "):
+                    self._parse_cache_reuse(line)
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     done = True
@@ -4275,6 +4489,8 @@ class StrataEngine:
                                            f"within {allow:.0f} s") from None
                     if line is None or line.startswith("ERR"):
                         break
+                    if line.startswith("CACHE_REUSE "):
+                        self._parse_cache_reuse(line)
                     if line.startswith("DONE"):
                         self._parse_done(line)
                         break
@@ -4647,6 +4863,7 @@ class StrataEngine:
                 self._pump_terminated = False
                 self.progress, self.last = None, {}
                 self.progress_ms, self.reused = 0, 0
+                self.progress_compute_ms = self.progress_kvmem_ms = None
 
 
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
@@ -5421,6 +5638,11 @@ class Vision:
                 obj.mark_evicted()
         if hasattr(self, "cache"):
             self.cache.clear()
+        spawn = getattr(self, "spawn", None)
+        log = spawn[1] if isinstance(spawn, tuple) and len(spawn) > 1 else None
+        if log is not None:                             # the shared log's handle: unload() keeps it, the end releases it
+            with contextlib.suppress(OSError):
+                log.close()
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def __del__(self):
@@ -6683,6 +6905,60 @@ def diagnose_bottleneck(live: dict, hardware: dict, engine: dict) -> dict:
 
 
 class Service:
+    def _begin_native_cache_observation(self, status):
+        # C1 reuses self.status. Reset only when this HTTP request owns the
+        # execution turn; clearing it while queued would erase the active turn.
+        for key in ('planned_cached_tokens','actual_cached_tokens','cache_source','cache_semantics_revision','restore_path','_kvmem_reuse_observed',
+                    'prompt_processed_tokens','prefill_elapsed_ms','prefill_reused_tokens','prefill_tps',
+                    'prefill_compute_ms','kvmem_ms'):
+            status.pop(key,None)
+
+    def _observe_native_cache(self, status, previous):
+        # last is request-thread-local for batching. Never borrow a previous
+        # request/leg's figures or replace this HTTP request's first observation.
+        if status.get('_kvmem_reuse_observed'):
+            return
+        current = getattr(self.engine, 'cache_reuse', None)
+        if not current:
+            current = getattr(self.engine, 'last', None)
+            if current is previous:
+                return
+        if not isinstance(current, dict) or 'actual_cached_tokens' not in current: return
+        values = {key:current[key] for key in ('planned_cached_tokens','actual_cached_tokens','cache_source','cache_semantics_revision','restore_path') if key in current}
+        values['_kvmem_reuse_observed'] = True
+        with self.status_lock:
+            status.update(values)
+            generation=(id(self.engine),getattr(self.engine,'gen',0))
+            if getattr(self,'kvmem_reuse_generation',None)!=generation:
+                self.kvmem_reuse_generation=generation
+                self.kvmem_reuse_totals={'own':0,'shared':0,'miss':0}
+            source=values.get('cache_source')
+            if source in self.kvmem_reuse_totals:
+                self.kvmem_reuse_totals[source]+=1
+
+    def _observe_prefill_progress(self, status):
+        if status.get('first_token') is not None:
+            return
+        obs = getattr(self.engine, 'prefill_progress', None)
+        if not isinstance(obs, dict):
+            return
+        values = {}
+        for src, dst in (('processed', 'prompt_processed_tokens'),
+                         ('elapsed_ms', 'prefill_elapsed_ms'),
+                         ('rate', 'prefill_tps'),
+                         ('reused', 'prefill_reused_tokens'),
+                         ('compute_ms', 'prefill_compute_ms'),
+                         ('kvmem_ms', 'kvmem_ms')):
+            val = obs.get(src)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                values[dst] = val
+        if not values:
+            return
+        with self.status_lock:
+            if status.get('first_token') is not None:
+                return
+            status.update(values)
+
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
@@ -6714,6 +6990,8 @@ class Service:
         # cached conversation and shared system prefix
         self._effort_end = False
         self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
+        from serve.kvmem_monitor import StorageLog
+        self.kvmem_monitor_log = StorageLog()
         self.config_path = None                         # #564: the run config the web page's Settings view edits
         self.config_lock = threading.Lock()
         # #321: browser pages of these origins may call /v1/* (CORS; "*" = any page - only with an api_key that
@@ -6852,6 +7130,8 @@ class Service:
             self._exact_prompt_cache.clear()
             self._render_inc_cache.clear()
             self._tpl_const_cache.clear()
+        from serve.generated_history import Directory
+        self.generated_history = Directory()  # a model switch changes tokenizer, template and native KV identity
         self.parser_cls = parser_for_template(getattr(self.template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))
         im_end = tokenizer.encode(IM_END, parse_special=True)
@@ -6884,6 +7164,7 @@ class Service:
         self.call_format = "glm" if pre in ("glm4", "glm5", "flint", "laguna") else "gemma" if pre == "gemma4" else \
             "dsml" if pre in ("joyai-llm", "deepseek-v3") else "lfm2" if pre == "lfm2" else \
             "inkling" if pre == "inkling2" else "function"
+        self.engine.inkling_model = self.call_format == "inkling"
         self.text_open_ids = []
         if self.call_format == "inkling":       # its replies are typed blocks, whatever its template says of tools
             self.parser_cls = InklingOutputParser
@@ -7391,7 +7672,7 @@ class Service:
         tok = load_tokenizer(tpath)
         if tok is None:
             raise ValueError(f"{target['id']} cannot be loaded: its tokenizer is missing ({tpath})")
-        tpl = tpath / "chat_template.jinja"
+        tpl = Path(cfg["kvmem_chat_template"]) if cfg.get("kvmem_chat_template") else tpath / "chat_template.jinja"
         return cfg, settings, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja")
 
     def _switch_to(self, target: dict) -> None:
@@ -7584,6 +7865,8 @@ class Service:
         spawn = getattr(self.engine, "spawn", None)
         if spawn and len(spawn) > 1 and isinstance(spawn[1], (list, tuple)):
             args = spawn[1]
+            if "--kvmem-mtp" in args:
+                return True
             if "--mtp" in args:
                 idx = args.index("--mtp")
                 if idx + 1 < len(args):
@@ -7593,9 +7876,14 @@ class Service:
                 else:
                     return True
         info = getattr(self.engine, "info", None)
-        if isinstance(info, dict) and info.get("has_mtp"):
+        if isinstance(info, dict) and (info.get("has_mtp") or info.get("mtp") in (1, "1", True)):
             return True
         return False
+
+    def mtp_forces_greedy(self) -> bool:
+        """Flash-Next disables MTP drafts under sampling (#3354); PolyStrata KVMem runs MTP with sampling."""
+        from serve import kvmem
+        return self.has_mtp and not kvmem.enabled(self.engine)
 
     @has_mtp.setter
     def has_mtp(self, val: bool | None) -> None:
@@ -7772,11 +8060,19 @@ class Service:
 
     def apply_settings(self, settings: dict) -> None:
         """#37: a model's own settings (model_settings()), at the start and at every switch to it."""
+        from serve import kvmem
+        kvmem.check_truncate_middle(settings.get("truncate_middle", getattr(self, "truncate_middle", False)),
+                                    engine=self.engine)
         for key, value in settings.items():
             if key == "aliases":
                 self.set_aliases(value)
             else:
                 setattr(self, key, value)
+        if self.model_arch is None and not isinstance(self.engine, MockEngine):
+            if self.qwen4:
+                self.model_arch = "qwen4exp"
+            elif self.call_format == "inkling":
+                self.model_arch = "inkling2_loop"
 
     def read_shared(self, config_path) -> None:
         """The settings shared with other apps (POST /settings), kept next to the model's run config as
@@ -8020,6 +8316,16 @@ class Service:
                     self.vision_held = True
                     print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
                           f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
+                    free_after = out.get("vram_free_mib")
+                    slots_after = out.get("expert_slots")
+                    need = min(v.elastic_mib, math.ceil(reader_room.reader_needs_mib(getattr(v, "max_tokens", None))))
+                    if (self._is_poly_engine() and isinstance(free_after, int)
+                            and (slots_after == 0 or free_after - base_res + 32 < need)
+                            and free_after - base_res + 16 < need
+                            and getattr(v, "use_cpu", lambda: False)()):
+                        print(f"[strata] images: only {max(0, free_after - base_res)} MiB of VRAM is free above the "
+                              f"{base_res} MiB reserve and the GPU reader needs about {need}: this picture is read on the CPU",
+                              flush=True)
                 except ValueError as e:
                     self.vision_no_shrink = "--vram-elastic" in str(e)     # an engine that never shrinks: not asked again
                     note = "" if self.vision_no_shrink and self.vision_no_shrink_said else f" ({e})"
@@ -8088,6 +8394,8 @@ class Service:
             was_alive = v.alive()
             if was_alive:
                 v.unload()
+            if self.vision_held and not getattr(v, "cpu_only", False):
+                time.sleep(0.2)      # give the driver/WDDM budget a moment to reflect the exited encoder's freed VRAM
             back = ""
             if self.vision_held:
                 if hasattr(self.engine, "vram") and self.loaded():
@@ -8559,6 +8867,29 @@ class Service:
                 print(f"[strata] could not save the shared settings: {e}", flush=True)
         return self.shared
 
+    def output_limit(self, req, *keys):
+        """Missing limits inherit defaults; explicit 0/-1 retain upstream unlimited semantics."""
+        chosen = None
+        for key in keys:
+            limit = token_limit(req.get(key), key)
+            if chosen is None and limit is not None:
+                chosen = limit
+        if chosen is not None:
+            return chosen
+        return int(self.shared.get("max_tokens", getattr(self, "kvmem_default_max_tokens", None)) or 0)
+
+    def settings_payload(self):
+        effort = self.effort_default() or "high"
+        effective = {**model_card_sampling(self.model_arch, effort not in ("none", "off")),
+                     **self.sampling_defaults, **self.shared,
+                     "reasoning_effort": effort, "max_tokens": self.output_limit({}, "max_tokens"),
+                     "reasoning_budget_tokens": self.shared.get("reasoning_budget_tokens", self.reasoning_budget_tokens),
+                     "preserve_thinking": self.preserve_thinking}
+        sources = {key: "shared" if key in self.shared else "service" for key in effective}
+        return {"shared": bool(self.shared), "defaults": self.shared, "effective": effective,
+                "sampling_by_effort": {key: {**model_card_sampling(self.model_arch, key not in ("none", "off")), **self.sampling_defaults, **self.shared} for key in ("none", "off", "low", "medium", "high", "xhigh")},
+                "sources": sources, "model": self.model, "server_instance": str(self.started_at)}
+
     def effort_default(self):
         """The thinking level of a request that names none: the settings shared with apps first, then the config's
         "reasoning_effort" (#1641).  Every API reads it here (the Responses API did not: 0.1.44.1)."""
@@ -8603,7 +8934,7 @@ class Service:
             return req
         req = dict(req)
         req.pop("_strata_effort_defaulted", None)
-        if "max_tokens" in s and not req.get("max_tokens") and not req.get("max_completion_tokens"):
+        if "max_tokens" in s and req.get("max_tokens") is None and req.get("max_completion_tokens") is None:
             req["max_tokens"] = s["max_tokens"]
         if effort is not None:
             if api == "openai":
@@ -9125,7 +9456,7 @@ class Service:
         off = kwargs.get("enable_thinking") is False or str(effort or "").strip().lower() in ("off", "none")
         # said either way: Gemma's template thinks only when told to, the others unless told not to.  The config's
         # preserve_thinking is the default; a request's chat_template_kwargs can still turn it off.
-        kwargs = {**self.template_tokens, **({"preserve_thinking": True} if self.preserve_thinking else {}), **kwargs,
+        kwargs = {**self.template_tokens, **({"preserve_thinking": self.preserve_thinking} if getattr(self, "client_reasoning_history", False) else {"preserve_thinking": True} if self.preserve_thinking else {}), **kwargs,
                   "enable_thinking": not off}
         if off:
             kwargs.pop("reasoning_effort", None)
@@ -9177,6 +9508,9 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
+        from serve import kvmem
+        if kvmem.enabled(self.engine):
+            return kvmem.encode(self, messages, tools, kwargs)
         exact_key = (self._prompt_cache_scope(), _freeze_val(messages), _freeze_val(tools), _freeze_val(kwargs),
                      bool(self.effort_end), bool(self.preserve_thinking))
         with self._prompt_cache_lock:
@@ -9296,6 +9630,8 @@ class Service:
         Leave room for an explicitly requested answer, or one eighth of the context when no answer limit was given.
         Image prompts are excluded by the caller because cutting encoded image embeddings would corrupt their layout.
         """
+        from serve import kvmem
+        kvmem.check_truncate_middle(True, engine=self.engine)
         ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
         if ctx <= 0:
             return ids
@@ -9320,9 +9656,18 @@ class Service:
 
 
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
+        from serve.kvmem_monitor import media_preparation
+        with media_preparation(self, bool(images_of(messages))):
+            return self._prepare(messages, tools, kwargs, max_new, force, req, cancel)
+
+    def _prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
+        if max_new is None and getattr(self, "kvmem_default_max_tokens", None) is not None:
+            max_new = self.kvmem_default_max_tokens
+        from serve import kvmem
+        kvmem.check_truncate_middle(self.truncate_middle, engine=self.engine)
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
@@ -9344,12 +9689,64 @@ class Service:
                     else:
                         part["source"] = str(image)
         fetched = self._note_unreadable_tool_images(messages, cancel)
-        if self.preserve_thinking and kwargs.get("preserve_thinking") is not False:
+        if self.preserve_thinking and not getattr(self, "client_reasoning_history", False) and kwargs.get("preserve_thinking") is not False:
             messages = self.restore_reasoning(messages)
-        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+        history = None
+        options = req or {}
+        raw_images = images_of(messages)
+        domain = getattr(self.embeddings, "history_domain", None) if getattr(self, "api_key", "") else b""
+        if (kvmem.enabled(self.engine) and getattr(self, "generated_history", None) is not None
+                and domain is not None and messages and messages[-1].get("role") in ("user", "tool")
+                and not force and not self.drop_oldest and not (raw_images and self.hy4)
+                and not options.get("strata_prefix") and not options.get("response_format")
+                and not (isinstance(options.get("text"), dict) and options["text"].get("format"))
+                and hasattr(self.tok, "token_bytes")):
+            media_identities = []
+            media_ready = True
+            if raw_images:
+                if (self.vision is None or
+                        (self.offline and any(src.startswith(("http://", "https://")) for src in raw_images))):
+                    media_ready = False
+                else:
+                    from serve.generated_history import media_fingerprint
+                    marks_opts = f"marks={self.image_marks!r}"
+                    for src in raw_images:
+                        if cancel is not None and cancel.is_set():
+                            raise ClientGone()
+                        try:
+                            if src in fetched:
+                                data = fetched[src]
+                            elif src.startswith(("http://", "https://")):
+                                data = Vision.download(src)
+                                fetched[src] = data
+                            else:
+                                data = Vision.load(src)
+                        except (ValueError, OSError):
+                            media_ready = False
+                            break
+                        media_identities.append(media_fingerprint("image", data, marks_opts))
+            if media_ready:
+                lookup = not options.get("cache_reset") and "kvmem_query" not in options
+                history = self.generated_history.begin(
+                    domain, messages, lookup, media_identities=media_identities if raw_images else None)
+            ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+            reserve = max_new if max_new and max_new > 0 else 1
+            if self.fit_max_tokens:
+                reserve = min(reserve, fit_floor(ctx))
+            if history is not None:
+                ids = encoded_ids = kvmem.encode(self, messages, tools, kwargs, history, ctx - CTX_SLACK - reserve)
+                history.prompt_ids = list(encoded_ids)
+            else:
+                ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+        else:
+            ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if self.drop_oldest:
             messages, ids = self.drop_oldest_turns(messages, tools, kwargs, ids, max_new)
             encoded_ids = ids
+        if req is not None and "kvmem_query" in req:
+            if not kvmem.enabled(self.engine):
+                raise ValueError("kvmem_query requires the KVMem-enabled PolyStrata worker")
+            ids = kvmem.resolve_query(self, messages, tools, kwargs, ids, req["kvmem_query"])
         thinking_on = (kwargs.get("enable_thinking", True) is not False
                        and str(kwargs.get("reasoning_effort") or "").strip().lower() not in ("off", "none"))
         if force and not thinking_on:
@@ -9429,21 +9826,99 @@ class Service:
             # images, and the model's own tokens go around each image's rows here, as llama.cpp puts them.
             literal = self.tok.encode(mark, parse_special=False)
             begin, end = ([one(around[0])], [one(around[1])]) if around else ([], [])
-            out, k = [], 0
-            for j, t in enumerate(ids):
-                if t == pad and (k < len(encoded) if start is None else j > 0 and ids[j - 1] == start):
-                    # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
-                    if k == len(encoded):
-                        raise ValueError("the prompt and its images do not match")
-                    out += begin + [pad] * encoded[k][1] + end
-                    k += 1
-                elif t == pad:
-                    out += literal
-                else:
-                    out.append(t)
-            if k != len(encoded):
-                raise ValueError("the prompt and its images do not match")
-            ids = out
+
+            def _expand_images(base_ids, pre_reused=0):
+                query = getattr(base_ids, "kvmem_query", None)
+                canonical = getattr(base_ids, "kvmem_canonical_end", -1)
+                user_anchor = getattr(base_ids, "kvmem_user_anchor", True)
+                raw_anchor_spans = getattr(base_ids, "kvmem_user_anchor_spans", ())
+                anchor_spans = [
+                    (item[0], item[1])
+                    for item in (raw_anchor_spans or ())
+                    if (isinstance(item, (tuple, list)) and len(item) == 2
+                        and type(item[0]) is int and type(item[1]) is int
+                        and 0 <= item[0] < item[1] <= len(base_ids))
+                ]
+                anchor_begins = [None] * len(anchor_spans)
+                anchor_ends = [None] * len(anchor_spans)
+                expanded_canonical = -1
+                expanded_reused = 0
+                no_query = query == (0, 0)  # an assistant-final continuation: (0, 0) means "no Query", not a span
+                if no_query:
+                    query = None
+                query_begin = query_end = None
+                out, k = [], 0
+                for j, t in enumerate(base_ids):
+                    if pre_reused > 0 and j == pre_reused:
+                        expanded_reused = len(out)
+                    if query and j == query[0]:
+                        query_begin = len(out)
+                    for idx_a, (ab, _) in enumerate(anchor_spans):
+                        if j == ab:
+                            anchor_begins[idx_a] = len(out)
+                    if j == canonical: expanded_canonical = len(out)
+                    if t == pad and (k < len(encoded) if start is None else j > 0 and base_ids[j - 1] == start):
+                        # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
+                        if k == len(encoded):
+                            raise ValueError("the prompt and its images do not match")
+                        out += begin + [pad] * encoded[k][1] + end
+                        k += 1
+                    elif t == pad:
+                        out += literal
+                    else:
+                        out.append(t)
+                    if query and j + 1 == query[1]:
+                        query_end = len(out)
+                    for idx_a, (_, ae) in enumerate(anchor_spans):
+                        if j + 1 == ae:
+                            anchor_ends[idx_a] = len(out)
+                    if j + 1 == canonical: expanded_canonical = len(out)
+                if pre_reused > 0 and pre_reused == len(base_ids):
+                    expanded_reused = len(out)
+                if k != len(encoded):
+                    raise ValueError("the prompt and its images do not match")
+                expanded_anchors = tuple(
+                    (b, e)
+                    for b, e in zip(anchor_begins, anchor_ends)
+                    if b is not None and e is not None and 0 <= b < e <= len(out)
+                )
+                if query:
+                    if query_begin is None or query_end is None or query_begin >= query_end:
+                        raise ValueError("the expanded image prompt lost its KVMem query span")
+                    return kvmem.Prompt(out, (query_begin, query_end), canonical_end=expanded_canonical,
+                                        user_anchor=user_anchor, user_anchor_spans=expanded_anchors), expanded_reused
+                if no_query:
+                    return kvmem.Prompt(out, (0, 0), canonical_end=expanded_canonical,
+                                        user_anchor=user_anchor, user_anchor_spans=expanded_anchors), expanded_reused     # the engine's turn key still needs the sentinel
+                return out, expanded_reused
+
+            pre_reused = history.pre_expansion_reused if history is not None else 0
+            ids, expanded_reused = _expand_images(ids, pre_reused)
+            if history is not None and pre_reused > 0:
+                history.reused = expanded_reused
+                check_ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+                if check_ctx > 0:
+                    check_fit = self.fit_max_tokens or self.drop_oldest
+                    check_room = check_ctx - CTX_SLACK - len(ids)
+                    overflows = check_room < 1 or (
+                        max_new is not None and max_new > 0 and max_new > check_room and
+                        (not check_fit or check_room < fit_floor(check_ctx)))
+                    if overflows:
+                        encoded_ids = kvmem.encode(self, messages, tools, kwargs, None, 0)
+                        history.reused = 0
+                        history.pre_expansion_reused = 0
+                        history.prompt_ids = list(encoded_ids)
+                        ids, _ = _expand_images(encoded_ids, 0)
+        if kvmem.enabled(self.engine):
+            ids = kvmem.Prompt(
+                ids,
+                getattr(ids, "kvmem_query", (0, 0)),
+                kvmem.cache_owner(req),
+                getattr(ids, "kvmem_canonical_end", -1),
+                getattr(ids, "kvmem_user_anchor", True),
+                getattr(ids, "kvmem_user_anchor_spans", ()),
+            )
+            ids.generated_history = history
         ctx = self.engine.max_context
         if ctx <= 0:
             if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
@@ -9893,13 +10368,17 @@ class Service:
         if ka is not None:
             ka.acquire()
         try:
-            if not self.preserve_thinking:
-                yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
-                                     suppress_tools=suppress_tools)
+            events = self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
+                               suppress_tools=suppress_tools)
+            history = getattr(ids, "generated_history", None)
+            if history is not None:
+                history.output = None
+                events = history.observe(self, ids, events, cancel)
+            if not self.preserve_thinking or getattr(self, "client_reasoning_history", False):
+                yield from events
                 return
             reasoning, text = [], []
-            for kind, payload in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
-                                           suppress_tools=suppress_tools):
+            for kind, payload in events:
                 if kind == "event" and payload.kind in ("reasoning", "content"):
                     (reasoning if payload.kind == "reasoning" else text).append(payload.text or "")
                 yield kind, payload
@@ -9937,12 +10416,12 @@ class Service:
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
         # the model card's sampling for this thinking state, then the config's block, then the settings shared with
         # apps; the request's own fields win over all of them
-        # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling,
+        # #3354: when MTP drafting is active (has_mtp) on an engine that disables drafts under sampling,
         # omitted sampling parameters remain greedy so MTP drafts are not silently disabled by model card defaults.
         explicit_thinking = self._explicitly_asked_thinking(sampling)
         if isinstance(sampling, dict) and "_strata_effort_defaulted" in sampling:
             sampling = {k: v for k, v in sampling.items() if k != "_strata_effort_defaulted"}
-        mtp_greedy = self.has_mtp and not request_asks_sampling(sampling, self.shared, self.sampling_defaults)
+        mtp_greedy = self.mtp_forces_greedy() and not request_asks_sampling(sampling, self.shared, self.sampling_defaults)
         card = {} if mtp_greedy else model_card_sampling(
             self.model_arch, thinking,
             greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
@@ -10042,7 +10521,8 @@ class Service:
             opening, force = parser.feed(force), None
         tail = ""                                       # the last characters written (the newlines before a call)
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
-        nf_retried = False                              # #879: the request was sent again after non-finite logits
+        nf_retried, nonfinite = False, False            # #879: the request was sent again after non-finite logits
+        pass_count = 0
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         loop_recovery = self.reasoning_loop_recovery
@@ -10156,9 +10636,15 @@ class Service:
                     if not par:
                         self.ensure_loaded()
                         with self.status_lock:
+                            self._begin_native_cache_observation(st)
                             st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
                                       generated=0, started=time.time(), first_token=None, tool=None, tail="",
-                                      max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
+                                      max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget,
+                                      _kvmem_prefill_tracked=True)
+                            if getattr(self, 'kvmem_monitor_gpu_uuid', None):
+                                st['kvmem_monitor_id'] = getattr(self.embeddings, 'kvmem_monitor_id', None) or uuid.uuid4().hex[:12]
+                                st['kvmem_client_request_id'] = (sampling or {}).get('_kvmem_request_id')
+                            st['has_media'] = bool(emb)
                             if wrap_loops:
                                 st.update(reasoning_repeat_coverage=None, reasoning_hesitation_score=None)
                             elif "reasoning_hesitation_score" in self.status:   # switched from a model with wrap enabled
@@ -10200,9 +10686,15 @@ class Service:
                                     queued_counted = False
                                     self.terminal_requests[request_id].update(state="waiting", admitted_at=time.time())
                                     self._terminal_event_locked(request_id, "admitted")
+                                    self._begin_native_cache_observation(st)
                                     st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
                                               generated=0, started=time.time(), first_token=None, tool=None, tail="",
-                                              max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
+                                              max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget,
+                                              _kvmem_prefill_tracked=True)
+                                    if getattr(self, 'kvmem_monitor_gpu_uuid', None):
+                                        st['kvmem_monitor_id'] = getattr(self.embeddings, 'kvmem_monitor_id', None) or uuid.uuid4().hex[:12]
+                                        st['kvmem_client_request_id'] = (sampling or {}).get('_kvmem_request_id')
+                                    st['has_media'] = bool(emb)
                                     if wrap_loops:
                                         st.update(reasoning_repeat_coverage=None, reasoning_hesitation_score=None)
                                     elif "reasoning_hesitation_score" in self.status:   # switched from a model with wrap enabled
@@ -10231,6 +10723,7 @@ class Service:
                     for ev in opening:
                         yield "event", ev
                     while True:
+                        pass_count += 1
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
                         prefix_at = None
@@ -10294,6 +10787,8 @@ class Service:
                             last_print_pc = last_out
                             pending_note_evs = []
                             for raw_item in gen:
+                                self._observe_native_cache(st, segment_before)
+                                self._observe_prefill_progress(st)
                                 if raw_item is None:               # heartbeat while the engine is quiet
                                     if pending_note_evs or n > 0:
                                         self._note(n, pending_note_evs, st, rate)
@@ -10591,6 +11086,7 @@ class Service:
                                     raise
                             segment_done = getattr(self.engine, "last", None)
                             if segment_done is not None and segment_done is not segment_before:
+                                self._observe_native_cache(st, segment_before)
                                 segments.append(dict(segment_done))
                         if nonfinite and not cancel.is_set():
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
@@ -10811,6 +11307,11 @@ class Service:
                             seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
                             self.history.append({
                                 "id": request_id,
+                                "kvmem_monitor_id": st.get('kvmem_monitor_id'),
+                                "kvmem_client_request_id": st.get('kvmem_client_request_id'),
+                                "kvmem_monitor_limit": st.get('max_tokens'),
+                                "finish_phase": st.get("phase"),
+                                "ttft_ms": (st["first_token"] - started) * 1000 if st.get("first_token") else None,
                                 "projection": ((sampling or {}).get("cvec", (sampling or {}).get(
                                     "experimental_speed_projection")) is not False)
                                 if loaded else None,
@@ -10818,6 +11319,11 @@ class Service:
                                 "gen": getattr(self.engine, "gen", None),       # #4636: the engine process this record is from
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
                                 "first_engine_token_s": first_engine_token_s,
+                                "planned_cached_tokens": st.get("planned_cached_tokens"),
+                                "actual_cached_tokens": st.get("actual_cached_tokens"),
+                                "cache_source": st.get("cache_source"),
+                                "cache_semantics_revision": st.get("cache_semantics_revision"),
+                                "restore_path": st.get("restore_path"),
                                 # the request's whole prompt, and the tokens read of it (None: an older engine)
                                 "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
                                 "reasoning_recoveries": recovery_count,
@@ -10826,6 +11332,12 @@ class Service:
                                    if st.get("reasoning_hesitation_score") is not None else {}),
                                 "engine_generated": last.get("generated"),
                                 "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"),
+                                "prefill_compute_ms": last.get("prefill_compute_ms"),
+                                "kvmem_ms": last.get("kvmem_ms"),
+                                "kvmem_restore_ms": last.get("kvmem_restore_ms"),
+                                "kvmem_paging_ms": last.get("kvmem_paging_ms"),
+                                "kvmem_checkpoint_ms": last.get("kvmem_checkpoint_ms"),
+                                "kvmem_recall_ms": last.get("kvmem_recall_ms"),
                                 "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
                                 if n and (last.get("generated") or 0) >= 2 and last.get("decode_ms") else None,
                                 "hit_rate": hit_rate, "pcie_share": pcie_share, "ram_blobs": last.get("ram_blobs"),
@@ -10965,6 +11477,10 @@ class Service:
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n,
                 "reasoning_recoveries": recovery_count}
+        if timings is not None and hasattr(ids, "kvmem_query"):
+            timings["cache_reuse"] = {k: st[k] for k in ("actual_cached_tokens", "planned_cached_tokens",
+                "cache_source", "restore_path", "cache_semantics_revision") if k in st}
+            timings["cache_reuse"]["generated_history_tokens"] = getattr(getattr(ids, "generated_history", None), "reused", 0)
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
             if finish == "length":
@@ -10990,6 +11506,14 @@ class Service:
                 # hears that the call was cut (chars 0: it is not in the text); the server's own retry (finish "stop", no call started)
                 # never ran for it, and a cut by max tokens would only meet the same cap again.
                 done["unread_tool_markup"] = {"reason": "cut_off", "chars": 0}
+        history = getattr(ids, "generated_history", None)
+        if (history is not None and segments and len(segments) == pass_count
+                and segments[-1].get("finish") in ("length", "stop")
+                and all(s.get("finish") == "hold" for s in segments[:-1])
+                and not (timed_out or nf_retried or nonfinite or recovery_count or close_retried
+                         or markup_retried is not None or forced_text or looped or repeated
+                         or cancel.is_set())):
+            history.output = raw_ids
         yield "done", done
 
 
@@ -11782,6 +12306,7 @@ def make_handler(svc: Service):
             auth = self.headers.get("Authorization", "")
             given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
             if key_matches(given, svc.api_key):
+                svc.embeddings.history_domain = hashlib.sha256(given.encode("utf-8")).digest()
                 return True
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
@@ -11800,6 +12325,19 @@ def make_handler(svc: Service):
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
             if path.startswith("/v1/") and self._foreign_page(body=False):
+                return
+            if path == '/kvmem-history-export':
+                body = (ROOT / 'serve/web/history-export.html').read_bytes()
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Security-Policy', "frame-ancestors 'none'")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if getattr(svc, 'kvmem_console_only', False) and (path in ('', '/api-monitor') or path.startswith(('/web/', '/fonts/'))):
+                self._json(404, {'error': {'message': 'Chat and monitoring are available in the KVMem console.'}})
                 return
             if path.startswith("/tool-media/"):
                 if not self._authorized():
@@ -11858,6 +12396,10 @@ def make_handler(svc: Service):
                 name = path[len("/web/"):]
                 types = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                          ".svg": "image/svg+xml"}
+                if name in ("app.js", "app.css", "tokens.css", "components.css"):
+                    from serve import kvmem
+                    if kvmem.enabled(svc.engine):
+                        name = "kvmem-" + name
                 f = ROOT / "serve" / "web" / name
                 ext = os.path.splitext(name)[1]
                 if "/" in name or "\\" in name or ext not in types or not f.is_file():
@@ -11870,6 +12412,14 @@ def make_handler(svc: Service):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                return
+            if path == "/api/monitor/snapshot":
+                if self._authorized():
+                    from serve import kvmem, kvmem_monitor
+                    if kvmem.enabled(svc.engine):
+                        self._json(200, kvmem_monitor.snapshot(svc))
+                    else:
+                        self._json(404, {"error": {"message": "KVMem monitor unavailable"}})
                 return
             if path == "/metrics/prometheus":
                 if self._authorized():
@@ -12102,7 +12652,7 @@ def make_handler(svc: Service):
                 return
             if path == "/settings":
                 if self._authorized():
-                    self._json(200, {"shared": bool(svc.shared), "defaults": svc.shared})
+                    self._json(200, svc.settings_payload())
                 return
             if path == "/config":                            # #564: the Settings view's keys of the run config
                 if self._authorized():
@@ -12114,11 +12664,14 @@ def make_handler(svc: Service):
                     self._json(200, svc.mcp.status() if svc.mcp else {"servers": [], "tools": 0})
                 return
             if path == "" or (path == "/api-monitor" and svc.api_monitor):
-                body = (ROOT / "serve" / "web" / ("monitor.html" if path else "index.html")).read_bytes()
+                from serve import kvmem
+                page = "monitor.html" if path else "kvmem-index.html" if kvmem.enabled(svc.engine) else "index.html"
+                body = (ROOT / "serve" / "web" / page).read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 if not path:
-                    self.send_header("Content-Security-Policy", PAGE_CSP)     # the page has no frames
+                    self.send_header("Content-Security-Policy", PAGE_CSP)
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -12527,7 +13080,7 @@ def make_handler(svc: Service):
             if not svc.loaded() and not getattr(svc.engine, "unloaded", False):
                 self._json(503, {"error": {"message": "the engine is not running"}})
                 return
-            card_defaults = {} if (svc.has_mtp and not request_asks_sampling(svc.shared, svc.sampling_defaults)) else \
+            card_defaults = {} if (svc.mtp_forces_greedy() and not request_asks_sampling(svc.shared, svc.sampling_defaults)) else \
                 model_card_sampling(svc.model_arch, True, greedy=asks_greedy(svc.shared, svc.sampling_defaults))
             defaults = {**card_defaults,
                         **svc.sampling_defaults, **svc.shared}
@@ -12535,8 +13088,9 @@ def make_handler(svc: Service):
             params = {names.get(k, k): v for k, v in defaults.items()
                       if k in ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",
                                "presence_penalty", "frequency_penalty", "penalty_last_n")}
-            params["n_predict"] = svc.shared.get("max_tokens", -1)
+            params["n_predict"] = svc.output_limit({}, "max_tokens")
             props = {"default_generation_settings": {"n_ctx": svc.reported_ctx(), "params": params},
+                     "effective_settings": svc.settings_payload(),
                      "total_slots": max(1, int(getattr(svc.engine, "batch", 0) or 0)),   # #1004: the batch slots
                      "model_alias": svc.model, "chat_template": svc.template.source,
                      "chat_template_caps": svc.template.caps,
@@ -12544,6 +13098,44 @@ def make_handler(svc: Service):
                      "is_sleeping": not svc.loaded()}
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
+            from serve import kvmem
+            if kvmem.enabled(svc.engine):
+                info = svc.engine.info
+                active = max(1, int(getattr(svc.engine, "batch", 0) or 0))
+                props["backend"] = "polystrata"
+                from serve.kvmem_monitor import execution
+                props['execution'] = execution(svc)
+                props["kvmem"] = {"enabled": True, "budget_tokens": info.get("kvmem_budget"),
+                                  "reserve_tokens": info.get("kvmem_reserve"),
+                                  "sink_tokens": info.get("kvmem_sink_tokens"),
+                                  "recent_tokens": info.get("kvmem_recent_tokens"),
+                                  "sink_source": info.get("kvmem_sink_source"),
+                                  "recent_source": info.get("kvmem_recent_source"),
+                                  "host_mib": info.get("kvmem_host_mib"),
+                                  "block_tokens": info.get("kvmem_block_tokens"), "kv_type": info.get("kv_type", "f16"),
+                                  "query_ranges": ["last_user_unicode_characters", "last_user_rendered_tokens"],
+                                  "history_reuse": info.get("history_reuse") in (1, "1"),
+                                  "history_scope": "retained_conversations" if int(info.get("kvmem_sessions", 1)) > 1 else "current_conversation",
+                                  "retained_sessions": int(info.get("kvmem_sessions", 1)),
+                                  "shared_host_quota": True,
+                                  "host_quota_scope": "process",
+                                  "max_active_requests": active,
+                                  "query_scorer":info.get("query_scorer"),
+                                  "graph_alpha":float(info.get("graph_alpha",0)),
+                                  "query_max_tokens":int(info.get("query_max_tokens",512)),
+                                  "query_replay_max_tokens":int(info.get("query_replay_max_tokens",2048)),
+                                  "batch_mtp":info.get("batch_mtp") in (1,"1"),"solo_mtp":info.get("mtp") in (1,"1"),
+                                  "mtp": info.get("mtp") in (1,"1"), "mtp_drafts":int(info.get("mtp_drafts",0)),
+                                  "vision": svc.vision is not None,
+                                  "vision_residency": (
+                                      "cpu" if getattr(svc.vision, "cpu_only", False)
+                                      else ("overlay" if getattr(svc.vision, "elastic", False) else "resident")
+                                  ) if svc.vision is not None else None,
+                                  "vision_elastic": bool(getattr(svc.vision, "elastic", False)) if svc.vision is not None else False,
+                                  "ssd":info.get("ssd") in (1,"1"),
+                                  "disk_mib":int(info.get("kvmem_disk_mib",0)),
+                                  "ssd_persistence":"process" if info.get("ssd") in (1,"1") else "none",
+                                  "shared_active_idle_quota":True, "vram_reserve_mib":getattr(svc,"kvmem_vram_reserve_mib",None)}
             version = getattr(svc.engine, "info", {}).get("version")
             if version:
                 props["build_info"] = "PolyStrata " + str(version)
@@ -12668,6 +13260,9 @@ def make_handler(svc: Service):
                 with svc.config_lock:
                     cfg = runconfig.load(svc.config_path)
                     new, changed = runconfig.apply(cfg, req.get("set") if isinstance(req, dict) else None)
+                    from serve import kvmem
+                    kvmem.check_truncate_middle(new.get("truncate_middle") is True, engine=svc.engine,
+                                                args=new.get("args"))
                     if changed:
                         bak = runconfig.save(svc.config_path, new)
             except ValueError as e:
@@ -12719,7 +13314,7 @@ def make_handler(svc: Service):
                 return
             print("[strata] other apps now use the settings: " + ", ".join(f"{k}={v}" for k, v in shared.items())
                   if shared else "[strata] other apps use their own settings again", flush=True)
-            self._json(200, {"shared": bool(shared), "defaults": shared})
+            self._json(200, svc.settings_payload())
 
         def _sse(self):
             use_chunked = (getattr(self, "request_version", "") >= "HTTP/1.1") and not self.close_connection
@@ -12817,9 +13412,7 @@ def make_handler(svc: Service):
             if validator is not None and req.get("strata_mcp"):
                 raise ValueError("structured response_format with MCP is not supported")
             svc.load()
-            limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
-            limit_old = token_limit(req.get("max_tokens"), "max_tokens")      # (both checked, whichever is used)
-            max_req = max_new = limit_new or limit_old or 0                   # 0/-1: the rest
+            max_req = max_new = svc.output_limit(req, "max_completion_tokens", "max_tokens")   # 0/-1: the rest
             # No cap of our own on the reply's length when logprobs are asked for: the reply is already bounded by
             # max_tokens (by the rest of the context when it is not sent), which is the only bound OpenAI and vLLM
             # put on it either.  A reply that is not streamed does hold every entry (its token, bytes and up to 20
@@ -13162,6 +13755,10 @@ def make_handler(svc: Service):
             responses_api.check_request(req)
             if isinstance(req, dict) and "_strata_effort_defaulted" in req:
                 req = {k: v for k, v in req.items() if k != "_strata_effort_defaulted"}
+            from serve import kvmem
+            if ((kvmem.enabled(svc.engine) or getattr(svc, 'kvmem_default_max_tokens', None) is not None)
+                    and req.get('max_output_tokens') in (0, -1)):
+                raise ResponsesError('max_output_tokens must be positive when specified', 'max_output_tokens')
             messages = responses_api.input_messages(req)
             no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
             prompt_tools, names, skipped = responses_api.request_tools(req, keep_none=True)
@@ -13203,13 +13800,13 @@ def make_handler(svc: Service):
             shown = responses_api.prompt_tools(req, prompt_tools) if svc.codex_compaction_cache else prompt_tools
             try:
                 try:
-                    ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
+                    ids, thinking, max_new = svc.prepare(messages, shown, kw, svc.output_limit(req, "max_output_tokens"), force=force,
                                                           req=req, cancel=cancel)
                 except ValueError:
                     if shown is prompt_tools:
                         raise
                     shown = prompt_tools                     # too long with the kept tools: the request as sent
-                    ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
+                    ids, thinking, max_new = svc.prepare(messages, shown, kw, svc.output_limit(req, "max_output_tokens"), force=force,
                                                           req=req, cancel=cancel)
             except ResponsesError:
                 raise
@@ -13254,7 +13851,7 @@ def make_handler(svc: Service):
             if no_tools:
                 callable_tools, deferred = None, False
             force = svc.force_text(forced_call(req.get("tool_choice"), None if no_tools else prompt_tools, callable_tools))   # "any" / {"type": "tool", "name": N}
-            max_new = token_limit(req.get("max_tokens"), "max_tokens") or 0   # 0/-1: the rest of the context
+            max_new = svc.output_limit(req, "max_tokens")                  # 0/-1: the rest of the context
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             validate_script_filter(req.get("script_filter"))
             validate_thinking_max_codeblocks(req.get("thinking_max_codeblocks"))
@@ -13640,6 +14237,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
     --min-free-vram-mib and --before-load, which win for every model.  ValueError names a bad value; nothing is set
     then, so a switch to a model with a bad config leaves the loaded one alone.  The keys of the server itself (host,
     api_key, allowed_hosts, cors_origins, ...) are main()'s: they come from the config the server started with."""
+    from serve import kvmem
+    kvmem.check_truncate_middle(cfg.get("truncate_middle") is True, args=cfg.get("args"))
     over = {k: v for k, v in (overrides or {}).items() if v is not None}
 
     def flag(key):                                     # an opt-in that is true or false (absent: false)
@@ -13708,6 +14307,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "reasoning_close_retry": cfg.get("reasoning_close_retry") is True,   # #1053: opt-in, off by default
         "drop_oldest": cfg.get("drop_oldest") is True,                       # #17: opt-in, off by default
         "truncate_middle": cfg.get("truncate_middle") is True,               # opt-in, off by default
+        "client_reasoning_history": cfg.get("client_reasoning_history") is True,
+        "kvmem_console_only": cfg.get("kvmem_console_only") is True,
         "preserve_thinking": cfg.get("preserve_thinking") is True,           # #25: opt-in, off by default
         "config_effort": effort,
         "codex_thread_titles": cfg.get("codex_thread_titles") is True,       # #923: opt-in, off by default
@@ -13736,11 +14337,9 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "before_load_ignore_failure": cfg.get("before_load_ignore_failure") is True,
         "before_load_strict": cfg.get("before_load_strict") is True,
         "memory_debug": bool(os.environ.get("STRATA_MEMORY_DEBUG")) or cfg.get("memory_debug") is True,
-        # 0.1.45: the model card's sampling (MODEL_CARD_SAMPLING) for the Strata project's families and Qwen4 on
-        # strata-poly (which declares "arch": "qwen4exp"); other models on strata-poly have no "arch" and keep
-        # their own defaults
-        "model_arch": "qwen4exp" if cfg.get("arch") == "qwen4exp" else (
-            None if poly_engine(cfg) else cfg.get("arch") or "qwen4exp"),
+        # 0.1.45: the model card's sampling (MODEL_CARD_SAMPLING) for the Strata project's families;
+        # strata-poly models use their declared arch (e.g. qwen4exp, inkling2_loop) or keep their own defaults
+        "model_arch": cfg.get("arch") if poly_engine(cfg) else cfg.get("arch") or "qwen4exp",
         "answer_room": cfg.get("answer_room") is not False,                 # 0.1.45: see ANSWER_ROOM_MIN_CAP
     }
 
@@ -13794,10 +14393,12 @@ def start_model(cfg: dict, tok, lazy: bool = False):
         pw_cap = _configured_pool_workers(cfg)
         if pw_cap is not None and not vcfg.get("threads"):              # #6497: inherit explicit CPU thread cap
             vcfg["threads"] = pw_cap
-        # strata-poly: an elastic GPU encoder works as with the Strata project's engine.  Its image turns ask the
-        # VRAM command for the startup reserve plus elastic_mib and give it back with a bare VRAM (Service._vision_up,
-        # _engine_reserve, _poly_startup_reserve), so the reserve of 0 that once kept it off is not asked any more.
-        if vcfg.get("elastic") is True and layer_split_of(cfg):
+        # strata-poly: an elastic GPU encoder works on CUDA (not HIP, which has no shrinkable expert cache).
+        if vcfg.get("elastic") is True and vcfg.get("gpu") and poly_engine(cfg) and cfg.get("backend") == "hip":
+            print('[strata] the vision section\'s "elastic" does not start a GPU encoder on demand with strata-poly on HIP: '
+                  "the encoder starts with the model (an encoder on the CPU starts with the first picture)", flush=True)
+            vcfg["elastic"] = False
+        elif vcfg.get("elastic") is True and layer_split_of(cfg):
             # the engine turns --vram-elastic off on a layer split (a cache per GPU): the encoder still starts
             # with the first picture and stops when idle, but its VRAM has to be free already
             print('[strata] images: on a layer split the expert cache cannot make room for the image encoder (the '
@@ -13888,7 +14489,7 @@ def shutdown(svc: Service, httpd, hub=None) -> None:
     engine, vision = svc.engine, svc.vision
     svc.idle_stop.set()                                 # no idle unload of an engine that is being closed
     closers = [httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
-               hub.close if hub is not None else None]
+               svc.images.close if svc.images else None, hub.close if hub is not None else None]
     for close in filter(None, closers):
         try:
             close()
@@ -14452,8 +15053,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     # some of the same attributes from the config as the Strata project's server does
     svc.overrides, svc.cfg_overrides = overrides, cfg_overrides
     svc.apply_settings(settings)                        # (the lines below say some of them; applied again before serve())
-    if a.engine != "strata" or (poly_engine(cfg) and cfg.get("arch") != "qwen4exp"):
+    if a.engine != "strata":                            # the mock engine: no model card's sampling
         svc.model_arch = None
+    elif poly_engine(cfg):                              # strata-poly models: apply Qwen4 / Inkling 2 Mini card defaults when detected
+        svc.model_arch = cfg.get("arch") or ("qwen4exp" if svc.qwen4 else "inkling2_loop" if svc.call_format == "inkling" else None)
     svc.answer_room = cfg.get("answer_room") is not False
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
@@ -14548,6 +15151,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if not isinstance(dlg, bool):
         raise SystemExit(f"[strata] config \"degenerate_loop_guard\" must be true or false, not {dlg!r}")
     svc.degenerate_loop_guard = svc.degenerate_loop_guard and dlg
+    default_output = cfg.get("kvmem_default_max_tokens")
+    svc.kvmem_monitor_gpu_uuid = cfg.get('kvmem_monitor_gpu_uuid')
+    svc.kvmem_vram_reserve_mib = cfg.get('kvmem_vram_reserve_mib')
+    if default_output is not None:
+        if isinstance(default_output, bool) or not isinstance(default_output, int) or default_output < 1:
+            raise SystemExit("kvmem_default_max_tokens must be a positive integer")
+        svc.kvmem_default_max_tokens = default_output
     etu = cfg.get("env_to_user", False)                # opt-in: see frontend._env_to_user
     if not isinstance(etu, bool):
         raise SystemExit(f"[strata] config \"env_to_user\" must be true or false, not {etu!r}")

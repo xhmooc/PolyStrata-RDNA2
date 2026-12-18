@@ -3,6 +3,9 @@
 
 #include "runtime.hpp"
 #include "vram_physical.hpp"
+#ifdef STRATA_KVMEM
+#include "kvmem_capture.hpp"
+#endif
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -93,6 +96,16 @@ void Gemma4::load_geometry() {
     const MetaValue* per_layer = find("embedding_length_per_layer_input");
     need(!per_layer || per_layer->u == 0, "token embeddings of a layer's own");
 
+    n_attn_ = 0;
+    head_dim_ = dim_full_;
+    for (int il = 0; il < n_layer_; ++il) if (!swa_[size_t(il)]) {
+#ifdef STRATA_KVMEM
+        if (opt_.memory.budget && n_attn_ && n_kv_ != kv_[size_t(il)])
+            throw std::runtime_error("Gemma KVMem needs uniform global KV heads");
+#endif
+        n_kv_ = kv_[size_t(il)];
+        ++n_attn_;
+    }
     // the dense MLP's width is its matrix's: a file may give it once a layer
     const TensorInfo* gate = tensor(0, "ffn_gate.weight");
     need(gate && gate->shape.size() == 2, "no blk.0.ffn_gate.weight");
@@ -200,6 +213,7 @@ void Gemma4::load_layer(int il) {
     auto has = [&](const char* n) { return tensor(il, n) != nullptr; };
 
     B.swa = swa_[(size_t) il] != 0;
+    B.memory_layer = B.swa ? -1 : int(std::count(swa_.begin(), swa_.begin() + il, uint8_t(0)));
     B.dim = B.swa ? dim_swa_ : dim_full_;
     B.n_kv = kv_[(size_t) il];
     B.n_rot = B.swa ? rot_swa_ : rot_full_;
@@ -258,6 +272,11 @@ int Gemma4::widest() const {
 // are one aligned load - which is also why the rings, one block for the whole model as the fp16 ones are, take two.
 void Gemma4::alloc_caches() {
     ring_ = std::min(opt_.max_context, window_ + rows_);
+#ifdef STRATA_KVMEM
+    // Provisional target rows may exceed a tiny prompt batch. Keep the whole
+    // accepted local window alive until keep() chooses the accepted prefix.
+    if (opt_.memory.budget) ring_=std::min(opt_.max_context,window_+std::max(rows_,opt_.window));
+#endif
     keep_ = std::min(window_, ring_);
     max_dim_ = std::max(dim_full_, dim_swa_);
     if (int8()) {
@@ -315,7 +334,7 @@ void Gemma4::alloc_caches() {
         // fp16 cache the quantization replaced), as wide as the widest layer's rows and as long as that layer's
         // rows.  --kv int8k needs only the keys' side: the values are the fp16 cache itself.
         for (const Block& B : blocks_) {
-            const size_t rows = B.swa ? (size_t) ring_ : (size_t) opt_.max_context;
+            const size_t rows = B.swa ? (size_t) ring_ : (size_t) cache_capacity();
             twin_halves_ = std::max(twin_halves_, rows * (size_t) B.n_kv * B.dim);
         }
         if (vmm_) {
@@ -358,7 +377,7 @@ void Gemma4::alloc_caches() {
             B.k_f16 = sh_k_f16_;
             B.v_f16 = sh_v_f16_;
         }
-        chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * opt_.max_context), 1, (size_t) rows_);
+        chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * std::max(cache_capacity(), ring_)), 1, (size_t) rows_);
         return;
     }
     size_t rings = 0;   // a window layer's rows are a ring, whatever the sequence's length
@@ -379,7 +398,7 @@ void Gemma4::alloc_caches() {
             B.vals = (uint16_t*) kv_alloc(row * sizeof(uint16_t), 1);
         }
     }
-    chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * opt_.max_context), 1, (size_t) rows_);
+    chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * std::max(cache_capacity(), ring_)), 1, (size_t) rows_);
 }
 
 Gemma4::~Gemma4() {
@@ -395,9 +414,12 @@ Gemma4::~Gemma4() {
 void Gemma4::twin_cover(size_t halves) {
     if (halves <= twin_mapped_) return;
     const size_t more = (halves - twin_mapped_) * sizeof(uint16_t);
-    size_t free_b = 0, total_b = 0;
-    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-    if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+    size_t free_b = available_vram_bytes();
+    if (vram_physical_) {
+        size_t raw_free = 0, raw_total = 0;
+        ck(cudaMemGetInfo(&raw_free, &raw_total), "cudaMemGetInfo");
+        free_b = sizing_free_bytes(raw_free);   // --vram-physical: the card's own free VRAM (NVML)
+    }
     size_t quarter = (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     if (pool_on_) {   // --vram-pool: the pool is the VRAM there is to give, and both twins' maps come out of it
         free_b = vpool_bytes();
@@ -432,7 +454,7 @@ void Gemma4::assign_scratch() {
     vraw_ = fbuf(kv);
     v_ = fbuf(kv);
     att_ = fbuf(heads);
-    score_ = fbuf((size_t) chunk_ * n_head_ * opt_.max_context);
+    score_ = fbuf((size_t) chunk_ * n_head_ * std::max(cache_capacity(), ring_));
     mlp_ = fbuf(n * n_embd_);
     rin_ = fbuf(n * n_embd_);
     if (!guess_.empty()) {   // one token at a time
@@ -441,6 +463,27 @@ void Gemma4::assign_scratch() {
         dg_up_ = fbuf((size_t) d_ff_);
         dg_h_ = fbuf((size_t) d_ff_);
     }
+#ifdef STRATA_KVMEM
+    if (opt_.memory.budget) {
+        memory_groups_ = size_t(cache_capacity()) / opt_.memory.block_tokens + 1;
+        // Normalized Q is consumed (including its ordered D2H copy) before
+        // attn_store(), and normalized K before attention uses score_. Reuse
+        // that scratch rather than displacing routed experts from VRAM. Tiny
+        // physical contexts can have less score scratch than a full Q batch.
+        const size_t score_floats=size_t(chunk_)*n_head_*cache_capacity();
+        memory_kpre_ = score_floats >= n * n_kv_ * head_dim_ ? score_ : fbuf(n * n_kv_ * head_dim_);
+        memory_qpre_ = score_floats >= n * n_head_ * head_dim_ ? score_ : fbuf(n * n_head_ * head_dim_);
+        const size_t key_count = memory_groups_ * n_attn_ * n_kv_ * head_dim_;
+        memory_stats_stride_=key_count+size_t(n_attn_)*n_head_*head_dim_;
+        memory_stats_all_ = fbuf(memory_stats_stride_*size_t(opt_.batch+1));
+        memory_ksums_=memory_stats_all_;
+        memory_qsums_ = memory_ksums_ ? memory_ksums_ + key_count : nullptr;
+        if (opt_.memory.mtp) {
+            memory_window_keys_ = fbuf(size_t(opt_.window) * n_attn_ * n_kv_ * head_dim_);
+        }
+    }
+#endif
+
     // assign_scratch() runs twice (the first pass only counts), so this is guarded: without it the counting
     // pass's pair is allocated and dropped.
     if (int8() && !q8c_) {   // this call's queries in the cache's own form, for attend_int8's dp4a
@@ -451,6 +494,151 @@ void Gemma4::assign_scratch() {
     }
     if (rows_ >= kStageRows) awork_ = fbuf(heads + heads / 2 + 1 + 3 * n * n_head_);   // a prompt batch's attention
 }
+
+#ifdef STRATA_KVMEM
+void Gemma4::init_memory() {
+    std::vector<KvmemPlane> planes;
+    for (size_t il = 0; il < blocks_.size(); ++il)
+        if (!blocks_[il].swa) {
+            const auto& b=blocks_[il];
+            planes.push_back({uint32_t(il),b.keys,b.vals,b.k_code,b.k_delta,b.v_code,b.v_delta});
+        }
+    if(memory_) memory_->rebind(std::move(planes));
+    else memory_ = std::make_shared<KvmemMemory>(*this,std::move(planes),n_head_,n_kv_,head_dim_,1.f);
+    const size_t total = memory_groups_ * n_attn_ * n_kv_ * head_dim_ + size_t(n_attn_) * n_head_ * head_dim_;
+    if(!h_memory_stats_all_) {
+        h_memory_stats_all_=static_cast<float*>(hmalloc(total*size_t(opt_.batch+1)*sizeof(float),"KVMem statistics staging"));
+        if(opt_.memory.mtp)
+            h_memory_window_keys_=static_cast<float*>(hmalloc(size_t(n_attn_)*opt_.window*n_kv_*head_dim_*sizeof(float),
+                                                             "KVMem accepted window staging"));
+    }
+    memory_ksums_=memory_stats_all_+size_t(bound_)*memory_stats_stride_;
+    memory_qsums_=memory_ksums_+memory_groups_*n_attn_*n_kv_*head_dim_;
+    h_memory_stats_=h_memory_stats_all_+size_t(bound_)*memory_stats_stride_;
+    if(memory_feedback_.empty()) {
+        memory_page_stride_=uint32_t((cache_capacity()+opt_.memory.block_tokens-1)/opt_.memory.block_tokens);
+        const size_t samples=size_t((cache_capacity()+31)/32+8);
+        memory_feedback_.resize(size_t(opt_.batch+1));
+        for(auto& capture:memory_feedback_) {
+            capture.config=static_cast<int64_t*>(dmalloc(7*sizeof(int64_t),"KVMem attention capture coordinates"));
+            capture.rows=static_cast<int32_t*>(dmalloc(samples*sizeof(int32_t),"KVMem attention sample rows"));
+            capture.mass=static_cast<float*>(dmalloc(samples*memory_page_stride_*sizeof(float),"KVMem sampled attention mass"));
+            capture.host=static_cast<float*>(hmalloc(samples*memory_page_stride_*sizeof(float),"KVMem attention feedback staging"));
+        }
+    }
+}
+void Gemma4::prepare_memory_capture(const int32_t* tokens,int n) {
+    // Full resident requests never consume captured Query rows. Avoid locking
+    // their maximum host workspace until an actual bounded Query needs it.
+    if(memory_->capture_query() && !h_memory_queries_)
+        h_memory_queries_=static_cast<float*>(hmalloc(size_t(n_attn_)*opt_.memory.query_max_tokens*n_head_*head_dim_*sizeof(float),
+                                                    "KVMem bounded Query staging"));
+    memory_->prepare_capture(tokens,n);
+    auto& capture=memory_feedback_.at(size_t(bound_));
+    const auto& rows=memory_->capture_samples();
+    if(!rows.empty()) {
+        ck(cudaMemcpyAsync(capture.rows,rows.data(),rows.size()*sizeof(uint32_t),cudaMemcpyHostToDevice,cs(st_)),
+            "KVMem attention sample rows");
+        ck(cudaMemsetAsync(capture.mass,0,rows.size()*memory_page_stride_*sizeof(float),cs(st_)),
+            "KVMem attention feedback clear");
+    }
+    feedback_call(*memory_,bound_,pos_,n);
+}
+void Gemma4::feedback_call(KvmemMemory& memory,int seq,int64_t first,int n) {
+    auto& capture=memory_feedback_.at(size_t(seq));
+    const auto& samples=memory.capture_samples();
+    const int64_t relative=first-memory.capture_begin();
+    const auto lo=std::lower_bound(samples.begin(),samples.end(),uint32_t(std::max<int64_t>(0,relative)));
+    const auto hi=std::lower_bound(lo,samples.end(),uint32_t(std::max<int64_t>(0,relative+n)));
+    const std::array<int64_t,7> config={first,memory.compact_position(first),memory.capture_begin(),
+        int64_t(memory.capture_map().size()),int64_t(memory.capture_pages().size()),lo-samples.begin(),memory_reaccept_?0:hi-lo};
+    // An empty sample range does not read any coordinates. Keep the device's
+    // zero-count sentinel across unsampled halves instead of launching a
+    // setter at every layer. The first call still initializes that sentinel.
+    if(config[6]==0 && capture.last[6]==0)return;
+    if(config!=capture.last) {
+        capture.last=config;
+        kvmem_capture_config(capture.config,config.data(),st_);
+    }
+}
+void Gemma4::memory_capture_call(int64_t first,int n) {
+    if(memory_ && !memory_drafting_)feedback_call(*memory_,bound_,first,n);
+}
+void Gemma4::clear_memory_capture() {
+    memory_capture_staged_ = false;
+    const size_t total = memory_groups_ * n_attn_ * n_kv_ * head_dim_ + size_t(n_attn_) * n_head_ * head_dim_;
+    ck(cudaMemsetAsync(memory_ksums_, 0, total * sizeof(float), cs(st_)), "KVMem statistics clear");
+}
+void Gemma4::stage_memory_capture(int n) {
+    const size_t groups = (size_t(memory_batch_start_ % opt_.memory.block_tokens) + n + opt_.memory.block_tokens-1) / opt_.memory.block_tokens;
+    const size_t width = groups * n_kv_ * head_dim_;
+    // A pitched D2H copy submits a separate transfer for each attention layer.
+    // At this boundary score_ is dead; pack there and submit one small transfer.
+    const size_t count=width*n_attn_;
+    if(count<=size_t(chunk_)*n_head_*cache_capacity()) {
+        kvmem_pack_key_sums(memory_ksums_,score_,n_kv_*head_dim_,int(groups),n_attn_,int(memory_groups_),st_);
+        ck(cudaMemcpyAsync(h_memory_stats_,score_,count*sizeof(float),cudaMemcpyDeviceToHost,cs(st_)),
+           "KVMem packed key statistics");
+    } else
+        ck(cudaMemcpy2DAsync(h_memory_stats_, width * sizeof(float), memory_ksums_,
+            memory_groups_ * n_kv_ * head_dim_ * sizeof(float), width * sizeof(float), n_attn_,
+            cudaMemcpyDeviceToHost, cs(st_)), "KVMem key statistics");
+    float* query = h_memory_stats_ + width * n_attn_;
+    const bool capture = memory_->capture_query();
+    if (capture)
+        ck(cudaMemcpyAsync(query, memory_qsums_, size_t(n_attn_) * n_head_ * head_dim_ * sizeof(float),
+            cudaMemcpyDeviceToHost, cs(st_)), "KVMem query statistics");
+    const auto& attention=memory_feedback_.at(size_t(bound_));
+    const size_t samples=memory_->capture_samples().size(),pages=memory_->capture_pages().size();
+    if(samples)ck(cudaMemcpy2DAsync(attention.host,pages*sizeof(float),attention.mass,
+        memory_page_stride_*sizeof(float),pages*sizeof(float),samples,cudaMemcpyDeviceToHost,cs(st_)),
+        "KVMem native attention feedback");
+    memory_capture_staged_ = true;
+}
+void Gemma4::commit_memory_capture(int n) {
+    if (!memory_capture_staged_) {
+        stage_memory_capture(n);
+        ck(cudaStreamSynchronize(cs(st_)), "KVMem accepted capture");
+    }
+    // eval() staged these copies before its existing logits synchronization;
+    // read() reaches here without that synchronization and takes the branch
+    // above. Never publish CPU statistics from an incomplete device pass.
+    const size_t groups = (size_t(memory_batch_start_ % opt_.memory.block_tokens) + n + opt_.memory.block_tokens-1) / opt_.memory.block_tokens;
+    const size_t width = groups * n_kv_ * head_dim_;
+    float* query = h_memory_stats_ + width * n_attn_;
+    const bool capture = memory_->capture_query();
+    memory_->accept_capture(n,memory_feedback_.at(size_t(bound_)).host,uint32_t(memory_->capture_pages().size()));
+    memory_->commit(n,h_memory_stats_,width,capture?query:nullptr,capture?h_memory_queries_:nullptr,
+        capture?size_t(opt_.memory.query_max_tokens)*n_head_*head_dim_:0);
+}
+void Gemma4::commit_memory_window(int n) {
+    if (memory_->try_commit_window(n, memory_window_keys_, uint32_t(opt_.window))) return;
+    // Provisional rows are kept individually, including separate halves of a
+    // recorded window. Transfer the tiny window once and reduce its accepted
+    // prefix on the CPU, avoiding a kernel per layer followed by a pitched copy.
+    // Rejected rows are transferred but never enter authoritative statistics.
+    const size_t width = size_t(n_kv_) * head_dim_;
+    ck(cudaMemcpyAsync(h_memory_window_keys_,memory_window_keys_,size_t(n_attn_)*opt_.window*width*sizeof(float),
+                       cudaMemcpyDeviceToHost,cs(st_)),"KVMem accepted window keys");
+    const auto& attention=memory_feedback_.at(size_t(bound_));
+    const size_t samples=memory_->capture_samples().size(),pages=memory_->capture_pages().size();
+    if(samples)ck(cudaMemcpy2DAsync(attention.host,pages*sizeof(float),attention.mass,
+        memory_page_stride_*sizeof(float),pages*sizeof(float),samples,cudaMemcpyDeviceToHost,cs(st_)),
+        "KVMem accepted window attention");
+    ck(cudaStreamSynchronize(cs(st_)),"KVMem accepted window");
+    const size_t groups=(size_t(memory_batch_start_%opt_.memory.block_tokens)+n+opt_.memory.block_tokens-1)/opt_.memory.block_tokens;
+    std::fill_n(h_memory_stats_,size_t(n_attn_)*groups*width,0.f);
+    for(int il=0;il<n_attn_;++il)for(int row=0;row<n;++row) {
+        const size_t group=(size_t(memory_batch_start_%opt_.memory.block_tokens)+row)/opt_.memory.block_tokens;
+        float* sum=h_memory_stats_+(size_t(il)*groups+group)*width;
+        const float* key=h_memory_window_keys_+(size_t(il)*opt_.window+row)*width;
+        for(size_t d=0;d<width;++d)sum[d]+=key[d];
+    }
+    memory_capture_staged_=true;
+    commit_memory_capture(n);
+}
+#endif
+
 
 // A sequence's rows are the full layers': a window layer's are part of its state (save_layer()).  Under --kv int8
 // a row is its codes and, in a second array, a delta every kQ8_0Values of them; the two are saved one after the
@@ -638,7 +826,16 @@ void Gemma4::load_extra(const uint8_t* src, int64_t pos) {
 
 // The recordings of a full layer's head are numbered by the rows they are sized for; a window layer's never
 // reads more than its window.
-int Gemma4::head_key(int il, int n) const { return swa_[(size_t) il] ? 0 : room_key(n); }
+int Gemma4::head_key(int il, int n) const {
+#ifdef STRATA_KVMEM
+    if (memory_ && !swa_[size_t(il)]) {
+        const bool query=memory_->capture_query() && memory_->query_last(pos_,n)>memory_->query_first(pos_,n);
+        const bool feedback=memory_feedback_.at(size_t(bound_)).last[6]>0;
+        return 4*room_key(n)+2*int(query)+int(feedback);
+    }
+#endif
+    return swa_[size_t(il)] ? 0 : room_key(n);
+}
 
 // One side of a layer's cache as the pair attend_int8 reads.  The fp16 pointers are null under --kv int8, so the
 // attention asks for the side it wants rather than naming keys or vals itself.
@@ -651,11 +848,17 @@ KvInt8 Gemma4::cache_int8(const Block& B, bool value) const {
 // same shape, and under --kv int8 the codes and the deltas are two arrays either way.
 void Gemma4::store(const float* x, const Block& B, int64_t pos, int n, bool value) {
     const int width = B.n_kv * B.dim;
+#ifdef STRATA_KVMEM
+    if (memory_ && !B.swa) pos=memory_->compact_position(pos);
+    const long long* store_at=memory_ && B.swa ? at_+1 : at_;
+#else
+    const long long* store_at=at_;
+#endif
     const bool q = int8() && (value ? !int8k() : true);   // this side's own format
     if (q) {
         int8_t* code = value ? B.v_code : B.k_code;
         uint16_t* delta = value ? B.v_delta : B.k_delta;
-        if (recording_) return store_int8_at(x, code, delta, B.n_kv, B.dim, n, at_, B.swa ? ring_ : 0, st_);
+        if (recording_) return store_int8_at(x, code, delta, B.n_kv, B.dim, n, store_at, B.swa ? ring_ : 0, st_);
         if (!B.swa) return store_int8(x, code, delta, B.n_kv, B.dim, pos, n, st_);
         const int at = (int) (pos % ring_), head = std::min(n, ring_ - at);
         store_int8(x, code, delta, B.n_kv, B.dim, at, head, st_);
@@ -663,7 +866,7 @@ void Gemma4::store(const float* x, const Block& B, int64_t pos, int n, bool valu
         return;
     }
     uint16_t* cache = value ? B.vals : B.keys;
-    if (recording_) return store_f16_at(x, cache, width, at_, n, B.swa ? ring_ : 0, st_);
+    if (recording_) return store_f16_at(x, cache, width, store_at, n, B.swa ? ring_ : 0, st_);
     if (!B.swa) return store_f16(x, cache, width, pos, n, st_);
     const int at = (int) (pos % ring_), head = std::min(n, ring_ - at);
     store_f16(x, cache, width, at, head, st_);
@@ -689,6 +892,11 @@ int64_t Gemma4::whole(int64_t at, int64_t m) const {
 // are not scaled: the norms set their size.
 void Gemma4::attn(Block& B, int64_t pos, int n) {
     if (rows_of_) return attn_rows(B, n);
+#ifdef STRATA_KVMEM
+    // read() also visits heads layer-major, in several row-sized subcalls.
+    // Its frame spans the full read; each head must bind its own sample range.
+    if(memory_ && !B.swa && !recording_ && !memory_drafting_) memory_capture_call(pos,n);
+#endif
     // a call is a picture or has no row of one (whole())
     const Image* im = image_at(pos);
     for (const Image& o : images_)
@@ -696,13 +904,39 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
             throw std::logic_error("a picture's rows in a call with other rows");
     const bool sees_all = B.swa && im != nullptr;
     const float* freq = B.swa ? nullptr : fp(freq_);
-    const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the tokens from what at_ holds
+    const long long* at = recording_ ? at_ : nullptr;
+    const long long* rotary_at = at;
+#ifdef STRATA_KVMEM
+    if (memory_ && at) rotary_at = at + 1;
+#endif
     lin(B.wq, xn_, qraw_, n, xq_);
+#ifdef STRATA_KVMEM
+    if (memory_ && !B.swa && memory_->capture_query() && memory_->query_last(pos,n)>memory_->query_first(pos,n)) {
+        head_norm_rope_capture(qraw_,B.dim,fp(B.q_norm),q_,memory_qpre_,B.dim,n_head_,B.n_rot,
+            B.theta_scale,pos,n,rms_eps_,st_,freq,nullptr,1,rotary_at);
+        const int from=memory_->query_first(pos,n), to=memory_->query_last(pos,n);
+        const size_t width=size_t(n_head_)*B.dim;
+        kvmem_query_sum(memory_qpre_,memory_qsums_+size_t(B.memory_layer)*width,int(width),from,to,st_);
+        ck(cudaMemcpyAsync(h_memory_queries_+(size_t(B.memory_layer)*opt_.memory.query_max_tokens+
+            size_t(memory_->query_offset(pos+from)))*width,memory_qpre_+size_t(from)*width,
+            size_t(to-from)*width*sizeof(float),cudaMemcpyDeviceToHost,cs(st_)),"Gemma Query capture");
+    } else
+#endif
     head_norm_rope(qraw_, B.dim, fp(B.q_norm), q_, B.dim, n_head_, B.n_rot, B.theta_scale, pos, n, rms_eps_, st_,
-                   freq, nullptr, 1, at);
+                   freq, nullptr, 1, rotary_at);
     lin(B.wk, xn_, kraw_, n, xq_);
+#ifdef STRATA_KVMEM
+    if (memory_ && !B.swa) {
+        float* normalized=memory_window_ ? memory_window_keys_+
+            (size_t(B.memory_layer)*opt_.window+size_t(pos-memory_batch_start_))*n_kv_*head_dim_ : memory_kpre_;
+        head_norm_rope_capture(kraw_,B.dim,fp(B.k_norm),k_,normalized,B.dim,B.n_kv,B.n_rot,
+            B.theta_scale,pos,n,rms_eps_,st_,freq,nullptr,1,rotary_at);
+        if (!memory_window_) kvmem_key_sums(normalized,memory_ksums_+size_t(B.memory_layer)*memory_groups_*n_kv_*head_dim_,
+            n_kv_*head_dim_,n,pos,memory_batch_start_,int(memory_groups_),int(opt_.memory.block_tokens),st_,rotary_at);
+    } else
+#endif
     head_norm_rope(kraw_, B.dim, fp(B.k_norm), k_, B.dim, B.n_kv, B.n_rot, B.theta_scale, pos, n, rms_eps_, st_,
-                   freq, nullptr, 1, at);
+                   freq, nullptr, 1, rotary_at);
     const float* values = kraw_;   // a layer without a value projection takes the keys'
     if (B.wv.p) {
         lin(B.wv, xn_, vraw_, n, xq_);
@@ -711,6 +945,12 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
     head_norm_rope(values, B.dim, nullptr, v_, B.dim, B.n_kv, 0, 1.f, pos, n, rms_eps_, st_);
     store(k_, B, pos, n, false);
     store(v_, B, pos, n, true);
+#ifdef STRATA_KVMEM
+    if (memory_) {
+        if (B.swa && at) at=rotary_at;
+        if (!B.swa) pos=memory_->compact_position(pos);
+    }
+#endif
     const int window = B.swa ? window_ : 0, ring = B.swa ? ring_ : 0;
     // a prompt batch through cuBLAS; a few tokens with the kernels that give a token the same bits in any company.
     // Under --kv int8 a batch goes the other way round: the codes are converted to halves once per token - O(rows)
@@ -727,7 +967,7 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
             uint16_t* v = B.v_f16;
             if (int8k()) v = B.vals;   // --kv int8k: the values are the fp16 cache itself
             else dequant_int8_to_f16(B.v_code, B.v_delta, B.v_f16, blocks, st_);
-            attend_batch(blas_, q_, B.k_f16, v, pos, n, score_, (size_t) chunk_ * n_head_ * opt_.max_context,
+            attend_batch(blas_, q_, B.k_f16, v, pos, n, score_, (size_t) chunk_ * n_head_ * std::max(cache_capacity(), ring_),
                          awork_, att_, B.dim, n_head_, B.n_kv, 1.f, st_, window, ring, sees_all);
         } else if (int8k()) {
             attend_int8_mixed(q_, KvInt8{q8c_, q8d_}, cache_int8(B, false), B.vals, pos, n, score_, chunk_, att_,
@@ -739,11 +979,19 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
                       !at ? 0 : B.swa ? std::min(window_ + n - 1, opt_.max_context) : room(n));
         }
     } else if (n >= kStageRows)
-        attend_batch(blas_, q_, B.keys, B.vals, pos, n, score_, (size_t) chunk_ * n_head_ * opt_.max_context, awork_,
+        attend_batch(blas_, q_, B.keys, B.vals, pos, n, score_, (size_t) chunk_ * n_head_ * std::max(cache_capacity(), ring_), awork_,
                      att_, B.dim, n_head_, B.n_kv, 1.f, st_, window, ring, sees_all);
     else
         attend(q_, B.keys, B.vals, pos, n, score_, chunk_, att_, B.dim, n_head_, B.n_kv, 1.f, st_, window, ring,
                sees_all, at, !at ? 0 : B.swa ? std::min(window_ + n - 1, opt_.max_context) : room(n));
+#ifdef STRATA_KVMEM
+    if (memory_ && !B.swa) {
+        const auto& capture=memory_feedback_.at(size_t(bound_));
+        if(capture.last[6]>0) kvmem_page_mass(q_,B.keys,int8()?Kvq8{B.k_code,B.k_delta}:Kvq8{},B.dim,n_head_,B.n_kv,
+            int(capture.last[6]),capture.config,capture.rows,capture.mass,int(memory_page_stride_),
+            n_attn_,int(opt_.memory.block_tokens),st_,score_,size_t(chunk_)*n_head_*cache_capacity(),1.f);
+    }
+#endif
     lin(B.wo, att_, ao_, n);
 }
 
@@ -765,14 +1013,36 @@ void Gemma4::attn_rows(Block& B, int n) {
     for (int i = 0; i < n; ++i) {
         const Row& r = rows_of_[i];
         const long long* ai = at_ + 2 * i;
+        const long long* rotary_at=ai;
+        const long long* store_at=ai;
+        int64_t physical=r.pos;
+#ifdef STRATA_KVMEM
+        auto* managed=sequence_memory(r.seq);
+        if (managed) {
+            rotary_at=ai+1;
+            if (B.swa) store_at=ai+1;
+            else physical=managed->compact_position(r.pos);
+        }
+#endif
         head_norm_rope(qraw_ + i * hq, B.dim, fp(B.q_norm), q_ + i * hq, B.dim, n_head_, B.n_rot, B.theta_scale, 0, 1,
-                       rms_eps_, st_, freq, nullptr, 1, ai);
+                       rms_eps_, st_, freq, nullptr, 1, rotary_at);
+#ifdef STRATA_KVMEM
+        if (managed && !B.swa) {
+            head_norm_rope_capture(kraw_+i*kv,B.dim,fp(B.k_norm),k_+i*kv,memory_kpre_+i*kv,
+                B.dim,B.n_kv,B.n_rot,B.theta_scale,0,1,rms_eps_,st_,freq,nullptr,1,rotary_at);
+            kvmem_key_sums(memory_kpre_+i*kv,memory_stats_all_+size_t(r.seq)*memory_stats_stride_+
+                size_t(B.memory_layer)*memory_groups_*kv,int(kv),1,r.pos,r.pos,int(memory_groups_),
+                int(opt_.memory.block_tokens),st_);
+        } else
+#endif
         head_norm_rope(kraw_ + i * kv, B.dim, fp(B.k_norm), k_ + i * kv, B.dim, B.n_kv, B.n_rot, B.theta_scale, 0, 1,
-                       rms_eps_, st_, freq, nullptr, 1, ai);
+                       rms_eps_, st_, freq, nullptr, 1, rotary_at);
         const int64_t keep = pos_;
         pos_ = r.pos;
-        const int sized = B.swa ? std::min(window_, opt_.max_context) : room(1);
+        int64_t padded=1024;while(padded<physical+1)padded*=2;
+        const int sized = B.swa ? std::min(window_, opt_.max_context) : int(std::min<int64_t>(padded,cache_capacity()));
         pos_ = keep;
+        {
         if (int8()) {
             // A row reads and writes the codes of the sequence it belongs to, not the bound one's (seq_buf is how
             // the fp16 path reaches them), and the values' side of a row is the codes the mode asks for: both
@@ -781,29 +1051,42 @@ void Gemma4::attn_rows(Block& B, int n) {
             uint16_t* kd8 = (uint16_t*) seq_buf(r.seq, B.k_delta);
             // The row's own key goes to the cache at its own position (the ring's row included), as the fp16
             // path's store_f16_at does: the position is the one the card holds for this row.
-            store_int8_at(k_ + i * kv, kc8, kd8, B.n_kv, B.dim, 1, ai, ring, st_);
+            store_int8_at(k_ + i * kv, kc8, kd8, B.n_kv, B.dim, 1, store_at, ring, st_);
             if (int8k()) {
                 // The values are the fp16 cache: the row's own, at its own position.
                 uint16_t* vc8 = (uint16_t*) seq_buf(r.seq, B.vals);
-                store_f16_at(v_ + i * kv, vc8, (int) kv, ai, 1, ring, st_);
+                store_f16_at(v_ + i * kv, vc8, (int) kv, store_at, 1, ring, st_);
                 // The queries' codes are the row's own (a row at a time, so the scratch's first row's worth).
-                attend_int8_mixed(q_ + i * hq, KvInt8{q8c_, q8d_}, KvInt8{kc8, kd8}, vc8, r.pos, 1, score_, chunk_,
-                                  att_ + i * hq, B.dim, n_head_, B.n_kv, 1.f, st_, window, ring, false, ai, sized);
-                continue;
+                attend_int8_mixed(q_ + i * hq, KvInt8{q8c_, q8d_}, KvInt8{kc8, kd8}, vc8, physical, 1, score_, chunk_,
+                                  att_ + i * hq, B.dim, n_head_, B.n_kv, 1.f, st_, window, ring, false, store_at, sized);
+                goto feedback;
             }
             int8_t* vc8 = (int8_t*) seq_buf(r.seq, B.v_code);
             uint16_t* vd8 = (uint16_t*) seq_buf(r.seq, B.v_delta);
-            store_int8_at(v_ + i * kv, vc8, vd8, B.n_kv, B.dim, 1, ai, ring, st_);
-            attend_int8(q_ + i * hq, KvInt8{q8c_, q8d_}, KvInt8{kc8, kd8}, KvInt8{vc8, vd8}, r.pos, 1, score_, chunk_,
-                        att_ + i * hq, B.dim, n_head_, B.n_kv, 1.f, st_, window, ring, false, ai, sized);
-            continue;
+            store_int8_at(v_ + i * kv, vc8, vd8, B.n_kv, B.dim, 1, store_at, ring, st_);
+            attend_int8(q_ + i * hq, KvInt8{q8c_, q8d_}, KvInt8{kc8, kd8}, KvInt8{vc8, vd8}, physical, 1, score_, chunk_,
+                        att_ + i * hq, B.dim, n_head_, B.n_kv, 1.f, st_, window, ring, false, store_at, sized);
+            goto feedback;
         }
         uint16_t* kc = (uint16_t*) seq_buf(r.seq, B.keys);
         uint16_t* vc = (uint16_t*) seq_buf(r.seq, B.vals);
-        store_f16_at(k_ + i * kv, kc, (int) kv, ai, 1, ring, st_);
-        store_f16_at(v_ + i * kv, vc, (int) kv, ai, 1, ring, st_);
-        attend(q_ + i * hq, kc, vc, r.pos, 1, score_, chunk_, att_ + i * hq, B.dim, n_head_, B.n_kv, 1.f, st_, window,
-               ring, false, ai, sized);
+        store_f16_at(k_ + i * kv, kc, (int) kv, store_at, 1, ring, st_);
+        store_f16_at(v_ + i * kv, vc, (int) kv, store_at, 1, ring, st_);
+        attend(q_ + i * hq, kc, vc, physical, 1, score_, chunk_, att_ + i * hq, B.dim, n_head_, B.n_kv, 1.f, st_, window,
+               ring, false, store_at, sized);
+        }
+        feedback: ;
+#ifdef STRATA_KVMEM
+        if (managed && !B.swa) {
+            feedback_call(*managed,r.seq,r.pos,1);
+            const auto& capture=memory_feedback_.at(size_t(r.seq));
+            if(capture.last[6]>0) kvmem_page_mass(q_+i*hq,
+                int8()?nullptr:static_cast<uint16_t*>(seq_buf(r.seq,B.keys)),
+                int8()?Kvq8{static_cast<int8_t*>(seq_buf(r.seq,B.k_code)),static_cast<uint16_t*>(seq_buf(r.seq,B.k_delta))}:Kvq8{},
+                B.dim,n_head_,B.n_kv,1,capture.config,capture.rows,capture.mass,int(memory_page_stride_),
+                n_attn_,int(opt_.memory.block_tokens),st_,score_,size_t(chunk_)*n_head_*cache_capacity(),1.f);
+        }
+#endif
     }
     lin(B.wo, att_, ao_, n);
 }
@@ -904,19 +1187,23 @@ void Gemma4::draft_step(int32_t token, int i) {
     lin(d_pre_, dxh_, x, 1);
     for (const Guess& G : guess_) {
         const Block& B = blocks_[(size_t) G.of];
+        int64_t cache_end=pos_-1;
+#ifdef STRATA_KVMEM
+        if (memory_ && !G.swa) cache_end=memory_->compact_position(pos_)-1;
+#endif
         rms_norm(x, fp(G.attn_norm), xn_, a, 1, d_eps_, st_);
         lin(G.wq, xn_, qraw_, 1);
         head_norm_rope(qraw_, G.dim, fp(G.q_norm), q_, G.dim, n_head_, G.n_rot, G.theta_scale, pos_, 1, d_eps_, st_,
                        G.swa ? nullptr : fp(d_freq_));
         // a window layer's token attends itself and the window_ - 1 before it; the asking token has no row
         if (int8k())
-            attend_int8_mixed(q_, KvInt8{q8c_, q8d_}, cache_int8(B, false), B.vals, pos_ - 1, 1, score_, chunk_,
+            attend_int8_mixed(q_, KvInt8{q8c_, q8d_}, cache_int8(B, false), B.vals, cache_end, 1, score_, chunk_,
                             att_, G.dim, n_head_, B.n_kv, 1.f, st_, G.swa ? window_ - 1 : 0, G.swa ? ring_ : 0);
         else if (int8())
-            attend_int8(q_, KvInt8{q8c_, q8d_}, cache_int8(B, false), cache_int8(B, true), pos_ - 1, 1, score_, chunk_,
+            attend_int8(q_, KvInt8{q8c_, q8d_}, cache_int8(B, false), cache_int8(B, true), cache_end, 1, score_, chunk_,
                       att_, G.dim, n_head_, B.n_kv, 1.f, st_, G.swa ? window_ - 1 : 0, G.swa ? ring_ : 0);
         else
-            attend(q_, B.keys, B.vals, pos_ - 1, 1, score_, chunk_, att_, G.dim, n_head_, B.n_kv, 1.f, st_,
+            attend(q_, B.keys, B.vals, cache_end, 1, score_, chunk_, att_, G.dim, n_head_, B.n_kv, 1.f, st_,
                    G.swa ? window_ - 1 : 0, G.swa ? ring_ : 0);
         lin(G.wo, att_, ao_, 1);
         rms_norm(ao_, fp(G.post_attn), cur_, a, 1, d_eps_, st_);

@@ -814,6 +814,96 @@ void test_kv_growth_fallback_low_vram_742() {
     CHECK(!kv_growth_fallback_fits(cfg, s_oom, d_lag, 88 * MiB, 0, /*pool_on=*/false));
 }
 
+void test_adaptive_wddm_headroom() {
+    // 1. Explicit numeric ceiling is preserved verbatim and clamped by learned backoff.
+    {
+        AdaptiveHeadroomInput in{};
+        in.valid = true;
+        in.physical_total_bytes = 8123 * int64_t(MiB);
+        in.physical_free_bytes = 700 * int64_t(MiB);
+        in.dxgi_budget_bytes = 7195 * int64_t(MiB);
+        in.dxgi_local_bytes = 7195 * int64_t(MiB);
+        in.requested_headroom_mib = 128;
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 128);
+        in.learned_limit_mib = 96;
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 96);
+    }
+
+    // 2. Clean 8 GB RTX 5050 Laptop (total=8123, budget=7195, other=150, phys_res=512):
+    //    slack=928 - (512 + 150 + 64) = 202 MiB -> quantized to 192 MiB (below ~250 MiB WDDM cliff).
+    {
+        AdaptiveHeadroomInput in{};
+        in.valid = true;
+        in.requested_headroom_mib = kElasticHeadroomAuto;
+        in.physical_reserve_mib = 512;
+        in.physical_total_bytes = 8123 * int64_t(MiB);
+        in.dxgi_budget_bytes = 7195 * int64_t(MiB);
+        in.dxgi_budget_peak_bytes = 7195 * int64_t(MiB);
+        in.dxgi_local_bytes = 6940 * int64_t(MiB);
+        in.physical_free_bytes = (8123 - 6940 - 150) * int64_t(MiB);  // other = 150 MiB
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 192);
+
+        // Light browser load (other = 280 MiB): 928 - (512 + 280 + 64) = 72 MiB -> 64 MiB.
+        in.physical_free_bytes = (8123 - 6940 - 280) * int64_t(MiB);
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 64);
+
+        // Heavy browser/video load (other = 500 MiB): yields completely to 0 MiB.
+        in.physical_free_bytes = (8123 - 6940 - 500) * int64_t(MiB);
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 0);
+    }
+
+    // 3. Live DXGI budget drop (Windows preempts 200 MiB before competing app allocates):
+    //    must immediately shrink instead of treating lower budget as extra WDDM slack.
+    {
+        AdaptiveHeadroomInput in{};
+        in.valid = true;
+        in.requested_headroom_mib = kElasticHeadroomAuto;
+        in.physical_reserve_mib = 512;
+        in.physical_total_bytes = 8123 * int64_t(MiB);
+        in.dxgi_budget_peak_bytes = 7195 * int64_t(MiB);
+        in.dxgi_budget_bytes = 6995 * int64_t(MiB);  // dropped by 200 MiB
+        in.dxgi_local_bytes = 6940 * int64_t(MiB);
+        in.physical_free_bytes = (8123 - 6940 - 150) * int64_t(MiB);
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 0);
+
+        // Once competing app exits and budget restores to peak, headroom recovers cleanly.
+        in.dxgi_budget_bytes = 7195 * int64_t(MiB);
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 192);
+    }
+
+    // 4. Tier caps: 12 GB card capped at 384 MiB, 16 GB / 24 GB cards capped at 512 MiB.
+    {
+        AdaptiveHeadroomInput in{};
+        in.valid = true;
+        in.requested_headroom_mib = kElasticHeadroomAuto;
+        in.physical_reserve_mib = 512;
+        in.physical_total_bytes = 12288 * int64_t(MiB);
+        in.dxgi_budget_bytes = 10800 * int64_t(MiB);
+        in.dxgi_budget_peak_bytes = 10800 * int64_t(MiB);
+        in.dxgi_local_bytes = 10000 * int64_t(MiB);
+        in.physical_free_bytes = (12288 - 10000 - 200) * int64_t(MiB);  // slack=1488, unclaimed=712 -> cap 384
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 384);
+
+        in.physical_total_bytes = 16384 * int64_t(MiB);
+        in.dxgi_budget_bytes = 14745 * int64_t(MiB);
+        in.dxgi_budget_peak_bytes = 14745 * int64_t(MiB);
+        in.dxgi_local_bytes = 14000 * int64_t(MiB);
+        in.physical_free_bytes = (16384 - 14000 - 300) * int64_t(MiB);  // slack=1639, unclaimed=763 -> cap 512
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 512);
+
+        // Learned backoff cap still dominates auto.
+        in.learned_limit_mib = 256;
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 256);
+    }
+
+    // 5. Missing telemetry fails closed to 0 MiB.
+    {
+        AdaptiveHeadroomInput in{};
+        in.valid = false;
+        in.requested_headroom_mib = kElasticHeadroomAuto;
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 0);
+    }
+}
 }  // namespace
 
 int main() {
@@ -835,6 +925,7 @@ int main() {
     test_reclaimable_headroom_honors_grow_reserve_and_raw_dxgi();
     test_vpool_post_prompt_expert_cache_recovery_677();
     test_kv_growth_fallback_low_vram_742();
+    test_adaptive_wddm_headroom();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;

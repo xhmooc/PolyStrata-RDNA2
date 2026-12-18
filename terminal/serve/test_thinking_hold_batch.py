@@ -151,6 +151,38 @@ class SoloAndSlots(HoldBatchCase):
         bgen = [r for r in self.requests() if r[0] == "BGEN" and r[-1].startswith("hold=20")]
         self.assertEqual(len(bgen), 1, self.requests())
 
+    def test_managed_batch_mtp_close_at_hold_collects_draft_counts(self):
+        self.start_hold(more=("--drafts",))
+        self.engine.info = {**(self.engine.info or {}), "kvmem": 1, "batch_mtp": 1}
+        from serve.kvmem import Prompt
+
+        def prompt(text):
+            return Prompt(text, (0, len(text)))
+
+        def run_first():
+            list(self.engine.generate_batched(prompt(b"LONGREPLY first"), 64, {}, threading.Event()))
+
+        first = threading.Thread(target=run_first)
+        first.start()
+        try:
+            time.sleep(0.15)
+            stream = self.engine.generate_batched(prompt(b"LONGREPLY second"), 64,
+                                                  {HOLD_KEY: (20, NO_ID)}, threading.Event())
+            got = []
+            try:
+                for token in stream:
+                    if token is not None:
+                        got.append(token)
+                        if len(got) == 20:
+                            break
+            finally:
+                stream.close()
+            self.assertEqual(got, REPLY[:20])
+            last = self.engine.last
+            self.assertEqual((last["finish"], last["drafts_offered"], last["drafts_accepted"]), ("hold", 40, 20))
+        finally:
+            first.join(30)
+
     def test_a_solo_leg_promoted_to_a_slot_holds_what_is_left(self):
         """The pass starts alone (GEN, hold=N), another request arrives, the pass is stopped and goes on in a slot: its key counts the tokens
         the solo leg already sent, and the pass still ends at exactly N tokens in all."""

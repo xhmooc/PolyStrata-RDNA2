@@ -15,6 +15,9 @@
 #pragma once
 
 #include "checkpoint_dtype.hpp"
+#ifdef STRATA_KVMEM
+#include "kvmem.hpp"
+#endif
 #include "cpu_experts.hpp"
 #include "host_res_alloc.hpp"
 #include "metal_balanced_budget.hpp"
@@ -98,6 +101,9 @@ struct Options {
     bool metal_optimize = true;
     bool metal_balanced = true;
 #endif
+#ifdef STRATA_KVMEM
+    KvmemOptions memory;
+#endif
     std::string model;
     std::vector<std::string> shards;  ///< --shard PATH (repeatable): further GGUF files of the
                                       ///< model, for renamed or metadata-stripped splits
@@ -123,6 +129,10 @@ struct Options {
                                   ///< NVIDIA) and ignore the Windows OS DXGI budget; for GPUs that drive no display
     std::string profile;          ///< expert use counts; orders the expert cache, and save_profile() adds to it
     bool gpu_experts = true;
+    bool elastic_experts = false; ///< lend idle prompt workspace to experts during solo Qwen35 MoE decode
+    bool elastic_experts_headroom = false; ///< opt-in Windows DXGI/NVML bounded steady-decode headroom
+    int elastic_headroom_mib = 128; ///< maximum above the DXGI budget (0..1024, or kElasticHeadroomAuto = -1)
+    int elastic_physical_reserve_mib = 512; ///< adapter-wide NVML free-memory floor during decode
     bool dump = false;            ///< print a checksum of every stage, for comparing against llama.cpp
     // A prompt batch.  More tokens a call and a larger staging buffer read a prompt faster, and both take VRAM
     // that the expert cache, and so decoding, does without.
@@ -485,6 +495,21 @@ struct StageKvCeiling {
 
 class Engine {
 public:
+#ifdef STRATA_KVMEM
+    bool kvmem_enabled() const noexcept { return bool(memory_); }
+    KvmemMemory& memory() { return *memory_; }
+    void drain_sequence_capture(int s) const { if (auto* m = sequence_memory(s)) m->drain_capture(); }
+    uint64_t logical_memory_payload_bytes() const;
+    const KvmemOptions& memory_options() const { return opt_.memory; }
+    /// What init_memory() took on the card: KVMem's statistics, capture and scoring buffers, outside budget+reserve.
+    uint64_t kvmem_aux_device_bytes() const { return kvmem_aux_device_; }
+    int64_t cache_position() const { return memory_ ? memory_->compact_position(pos_) : pos_; }
+    int cache_capacity() const { return opt_.memory.budget ? int(opt_.memory.budget + opt_.memory.reserve) : opt_.max_context; }
+#else
+    bool kvmem_enabled() const noexcept { return false; }
+    int64_t cache_position() const { return pos_; }
+    int cache_capacity() const { return opt_.max_context; }
+#endif
     Engine();
     virtual ~Engine();
     Engine(const Engine&) = delete;
@@ -519,6 +544,7 @@ public:
     double numa_share() const { return node_share_; }
     int64_t pos() const { return pos_; }
     int64_t meta_u(const char* key, int64_t fallback) const;
+    int32_t token_id(const char* text) const;
     /// The mapped bytes of each of the model's files, the one with the metadata first; {nullptr, 0} for a file
     /// without tensors.
     std::vector<std::pair<const uint8_t*, size_t>> model_views() const;
@@ -531,6 +557,7 @@ public:
 
     /// Forget the sequence.
     void reset();
+    void elastic_info() const; ///< live INFO facts, emitted only when the opt-in feature is active
     /// STRATA_FREEZE_EXPERTS: lift the freeze for the caller's own cache change (the serve VRAM
     /// resize); refreeze_experts() puts it back, and the resized cache is what every request reads.
     void unfreeze_experts();
@@ -585,7 +612,12 @@ public:
         const int32_t* tokens;
         int n;
     };
-    bool co_reads() const { return !next_ && !split_ && read_rows_ > rows_ && reads_by_layer(); }
+    bool co_reads() const {
+#ifdef STRATA_KVMEM
+        if (memory_) return false;
+#endif
+        return !next_ && !split_ && read_rows_ > rows_ && reads_by_layer();
+    }
     bool read(const int32_t* tokens, int n, const Mark* marks = nullptr, int n_marks = 0,
               const std::function<bool(int, int)>* turn = nullptr, const CoRead* co = nullptr, int n_co = 0);
     /// The prompt's reads are done: the expert cache takes back what Options::stage_read_mib lent the staging
@@ -639,7 +671,7 @@ public:
 #if defined(STRATA_GPU_SYCL)
     virtual bool can_burst_window() const { return false; }
 #else
-    virtual bool can_burst_window() const { return !next_ && !split_; }
+    virtual bool can_burst_window() const { return !next_ && !split_ && !kvmem_enabled(); }
 #endif
     void burst_window(const int32_t* tokens, int t, bool picks,
                       const std::function<bool(int off, int count)>& on_slice);
@@ -659,12 +691,18 @@ public:
     bool drafts() const { return next_ ? next_->drafts() : draft_ || (block_guess_ && (own_blocks() || all_cached())); }
     /// The guesses of a window come out of draft(token, 0, &p) together: asking for one more costs nothing.
     bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
-    /// True when the active model family supplies its own block drafter (e.g. DFlash2), independent of all_cached().
+    /// True when the active model family supplies its own block drafter (e.g. DFlash2, DMTP), independent of all_cached().
     bool has_own_blocks() const { return next_ ? next_->has_own_blocks() : own_blocks(); }
     /// Opt-in Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp) via STRATA_POLY_HYBRID_DF2=1.
     bool hybrid_df2_active() const { return !next_ && !split_ && hybrid_df2_enabled() && own_blocks(); }
     /// True when the bound sequence's external block drafter needs a 1-token eval() seed before block drafting.
     virtual bool df2_needs_seed() const { return false; }
+    /// True when the active block drafter (e.g. Qwen4 DMTP) invokes target draft_step() on KVMem's managed KV view.
+    virtual bool block_draft_uses_target_mtp() const { return false; }
+    /// True when Qwen4 DMTP cascade drafter is loaded and active.
+    virtual bool dmtp_active() const { return false; }
+    /// Pre-allocated DMTP drafter VRAM bytes (weights + L4 KV ring), 0 when inactive or not pre-allocated.
+    size_t dmtp_vram_bytes() const { return pre_alloc_dmtp_bytes_; }
     /// Ask the next greedy window() (with eval_picks()) to fuse GPU accept + draft block before its single sync.
     void fuse_draft_next() { fuse_draft_ = true; }
     virtual bool can_fuse_draft() const { return false; }
@@ -899,10 +937,46 @@ public:
     /// Opt-in paged BasinKV: promise the blocks that saving rows [0, end) of the bound sequence may take (a pad
     /// of the MTP layer, a tail flush); false when the pool cannot give them. Default: nothing to promise.
     virtual bool prepare_save_rows(int64_t end) { (void) end; return true; }
+#ifdef STRATA_KVMEM
+    // Transfer an inactive managed owner; native copy_seq keeps its copy semantics.
+    void move_memory_seq(int from, int to);
+    KvmemMemory* sequence_memory(int s) const { return s==bound_?memory_.get():seqs_.at(size_t(s)).memory.get(); }
+#endif
 
 protected:
     /// Verifies that the caller's translation unit agrees with engine.cpp on Options/Engine sizes and key offsets.
     void check_tu_abi(const char* tu_name) const;
+#ifdef STRATA_KVMEM
+    friend class KvmemMemory;
+    friend struct PolyLayerwise;
+    friend class KvmemTransfer;
+    virtual void init_memory() { throw std::runtime_error("KVMem is not wired for this architecture"); }
+    virtual void clear_memory_capture() {}
+      virtual void prepare_memory_capture(const int32_t*,int) {}
+      virtual void memory_capture_call(int64_t,int) {}
+    virtual void capture_reused_memory_draft() {}
+    virtual void stage_memory_capture(int) {}
+    virtual void commit_memory_capture(int) {}
+    // Backends can stage all accepted single-row statistics before the
+    // normal logits fence. The row index refers to this step's active order.
+    virtual bool can_capture_step(int) const { return false; }
+    virtual void stage_step_capture(const int*, int) {}
+    virtual void commit_step_capture(int) {}
+    bool memory_step_capture_ = false;
+    virtual void commit_memory_window(int) {}
+    std::shared_ptr<KvmemMemory> memory_;
+    std::shared_ptr<KvmemCapturePool> capture_pool_;
+      std::shared_ptr<kvmem::HostKvStorage> shared_storage_;
+      std::shared_ptr<kvmem::PageSoftmaxCuda> shared_recall_;
+      std::shared_ptr<kvmem::GraphStatisticsBudget> shared_graph_budget_;
+      bool memory_ready_ = false;
+    bool memory_batch_ = false;
+    bool memory_window_ = false, memory_drafting_ = false, memory_reaccept_ = false;
+    int64_t memory_batch_start_ = 0;
+    /// What init_memory() itself takes: KVMem's statistics, capture and scoring buffers, outside budget+reserve.
+    uint64_t kvmem_aux_device_ = 0, kvmem_aux_host_ = 0;
+    bool kvmem_aux_accounting_ = false;
+#endif
     // ---- what an architecture supplies ----
     /// The model's shape from its metadata: load_shape() for what every architecture has, then its own.
     virtual void load_geometry() = 0;
@@ -1473,6 +1547,8 @@ protected:
     void run(const int32_t* tokens, int n);
     bool try_eval_full_graph(const int32_t* tokens, bool picks);
     bool try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse, const PolyTreeSpec* tree);
+    bool read_native(const int32_t* tokens, int n, const Mark* marks, int n_marks,
+                     const std::function<bool(int, int)>* turn, const CoRead* co, int n_co);
     bool pick_way(int t);
     void took_way(int t, double ms);
     void layer(int il, int n);
@@ -1597,6 +1673,12 @@ protected:
     void embed(int32_t token, float* dst) const;
     void dbg(const char* name, int il, const float* dev, int n);
     float* fbuf(size_t n);
+    float* elastic_fbuf(size_t n, size_t decode_n);
+    void* elastic_alloc(size_t bytes, size_t decode_bytes, const char* what);
+    void elastic_workspace(bool full);
+    void elastic_tick();
+    void elastic_admit(size_t need);
+    void elastic_report(const char* phase, double ms = 0);
     int room(int n) const;
     int room_key(int n) const;
     void* dmalloc(size_t bytes, const char* what);
@@ -1633,6 +1715,10 @@ protected:
     void cover_rows(int64_t end);   // cover() without --kv-block-stage-above's fall-back
     /// cover() for rows whose cold blocks are not written here (copy_seq(), a CoW mount): no paged BasinKV promise.
     void cover_pages(int64_t end);
+    // Map a managed speculation window before the first provisional write.
+    void cover_draft(int rows) {
+        cover(cache_position() + ((elastic_enabled_ || kvmem_enabled()) ? opt_.window : rows));
+    }
 
     // VRAM mapped onto addresses reserved for the most it can be, a piece at a time (CUDA's virtual memory
     // management): it grows and shrinks at its end and keeps its address, which recorded launches hold.
@@ -1647,6 +1733,24 @@ protected:
         size_t bytes = 0;   ///< for every `per` rows
         int per = 1;
     };
+    struct Workspace : Mapped {
+        size_t full = 0, keep = 0;
+        const char* name = nullptr;
+    };
+    friend struct ElasticTestAccess;
+#ifdef STRATA_ELASTIC_TESTING
+    int elastic_fail_after_ = -1;
+    int elastic_budget_fault_ = 0;
+#endif
+    std::vector<Workspace> elastic_workspaces_;
+    bool elastic_enabled_ = false, elastic_full_ = true;
+    uint64_t elastic_ticks_ = 0;
+    size_t elastic_extra_ = 0;
+    int64_t elastic_shared_base_ = -1;
+    bool elastic_headroom_blocked_ = false;
+    int elastic_headroom_limit_mib_ = -1;
+    int64_t elastic_headroom_budget_peak_ = 0;
+    unsigned elastic_oom_backoffs_ = 0;
     void vmm_reserve(Mapped& m, size_t bytes);
     void vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what);
     void vmm_unmap(Mapped& m, size_t bytes);
@@ -1684,8 +1788,21 @@ protected:
     bool work_lent_ = false;
     size_t layout_prompt_buffers(int cap_rows, bool assign);
     size_t reclaimable_cache_headroom();
+    size_t prompt_margin() const;
+    bool prompt_headroom_enabled() const;
+    bool prompt_headroom_active() const;
+    void prompt_headroom_repay(size_t extra_need = 0);
+    void prompt_headroom_tick();
     void take_prompt(int need_rows = 0);
     void lend_prompt();
+    int64_t prompt_headroom_shared_base_ = -1;
+    int64_t prompt_headroom_budget_peak_ = 0;
+    int64_t prompt_headroom_ticks_ = 0;
+    size_t prompt_headroom_extra_ = 0;
+    int prompt_headroom_limit_mib_ = -1;
+    bool prompt_headroom_blocked_ = false;
+    bool prompt_headroom_warmed_ = false;
+    bool prompt_headroom_steady_ = false;
     /// The scratch in two layouts (scratch_layouts()): one for a call of fewer than kStageRows tokens, which stays,
     /// and one for a prompt's batch, which is part of prompt_map_ and lent with it.  use_scratch(true) gives the
     /// buffers their places in the prompt's, use_scratch(false) in the other.  Recordings are made and replayed
@@ -1693,12 +1810,18 @@ protected:
     bool two_scratch_ = false, prompt_scratch_ = false;
     float* scratch_few_ = nullptr;
     float* scratch_batch_ = nullptr;
+    void* xq_few_ = nullptr;
+    void* xq_batch_ = nullptr;
+    void* q8_few_ = nullptr;
+    void* q8_batch_ = nullptr;
     void use_scratch(bool batch);
     void fill_now();
     void widen_stage(bool two_layers = false);
     void narrow_stage();
     void trim_stage();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
+    size_t available_vram_bytes(size_t* total_out = nullptr, int64_t* dxgi_debt_out = nullptr,
+                                bool* wddm_budgeted_out = nullptr) const;
     bool mind_card_vram(bool allow_grow = true);
     /// demote_kv(): on HIP a claimed pool holds the VRAM a cut gave back (the card and Windows count it as used already), and
     /// mind_card_vram()'s pressure answer may not grow the expert cache into it: this does, as that function's own growth from the pool.
@@ -1709,7 +1832,7 @@ protected:
     int64_t kv_grow() const;    ///< cover()'s step: kKvGrow, or kKvGrowBatch with batch slots off Metal
     int64_t kv_ahead() const;   ///< and the rows it maps past the call's
     void held_is_budget();
-    void settle_swaps();
+    void settle_swaps(bool drain_loan = true);
     virtual void clear_arch_graphs() {}
     /// Additional external reserve requested above the startup reserve via VRAM <mib>.
     /// Propagated into balanced Metal's small_cap (process-local) and > 24 GiB pre-launch host_reserve
@@ -1842,6 +1965,7 @@ protected:
     std::unique_ptr<Shards> gg_;
     std::unique_ptr<Shards> dg_;      ///< Options::draft_model, while the draft block is read from it
     const Shards* block_ = nullptr;   ///< the file the draft block is in: gg_ or dg_
+    int draft_src_layer_ = -1;        ///< layer index of the draft block inside *block_ (n_layer_ or 0 for sidecar)
     std::shared_ptr<Workers> workers_;   ///< on several cards, one for all of them: they take turns
     std::unique_ptr<Aside> aside_;       ///< hands the card a call's cached experts while the workers do the CPU's
     std::unique_ptr<Aside> defer_aside_; ///< runs deferred CPU experts asynchronously while the card advances to next layer
@@ -2099,6 +2223,9 @@ protected:
         bool draft = false; ///< draft-block buffer (il == n_layer_); cleared on undrafted batch->solo recovery
     };
     struct Seq {
+#ifdef STRATA_KVMEM
+        std::shared_ptr<KvmemMemory> memory;
+#endif
         int64_t pos = 0, draft_pos = 0, kv_rows = 0, kv_reach = 0, ahead_pos = -1;
         int32_t ahead_tok = 0;
         float* state = nullptr;
@@ -2119,6 +2246,9 @@ protected:
         size_t twin_mapped = 0;
     };
     std::vector<Seq> seqs_;      ///< the bound one's place holds nothing while it is bound
+#ifdef STRATA_KVMEM
+    float* memory_batch_outputs_ = nullptr;
+#endif
     int bound_ = 0;
     std::vector<Buf> bufs_;      ///< the bound sequence's: what kv_alloc() and seq_alloc() gave it, in that order
     size_t again_ = SIZE_MAX;    ///< while alloc_caches() points at the bound sequence's buffers again: the next one
@@ -2509,6 +2639,10 @@ protected:
         const uint8_t* mirror = nullptr;
     };
     struct AsyncLoanReturn {
+#ifdef STRATA_KVMEM
+        // Dispatch thread only. Zero preserves the ordinary publication fences.
+        int64_t publish_tick = 0;
+#endif
         std::vector<LoanEntry> entries;
         std::vector<void*> events;        ///< cudaEvent_t (DisableTiming | BlockingSync), one per batch
         std::atomic<size_t> recorded{0};  ///< batches whose copy & event record are queued on up_
