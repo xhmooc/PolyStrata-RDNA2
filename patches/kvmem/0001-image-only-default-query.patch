@@ -1,0 +1,41 @@
+--- a/backends/polystrata/serve/kvmem.py
++++ b/backends/polystrata/serve/kvmem.py
+@@ -273,6 +273,30 @@
+     if isinstance(content, list):
+         return bool(_text_part_indices(content, require_non_whitespace=True))
+     return False
++
++
++_DEFAULT_IMAGE_QUERY = "请描述这张图片。"
++
++
++def _fill_image_only_query(messages):
++    if not messages or not isinstance(messages[-1], dict) or messages[-1].get("role") != "user":
++        return messages
++    content = messages[-1].get("content")
++    if not isinstance(content, list) or _text_part_indices(content, require_non_whitespace=False):
++        return messages
++    if not any(
++        isinstance(part, dict) and (
++            part.get("type") in ("image_url", "image", "input_image")
++            or "image_url" in part or "image" in part
++        )
++        for part in content
++    ):
++        return messages
++    out = list(messages)
++    message = dict(messages[-1])
++    message["content"] = list(content) + [{"type": "text", "text": _DEFAULT_IMAGE_QUERY}]
++    out[-1] = message
++    return out
+ 
+ 
+ def _build_marked_probe(messages_slice, user_idx, begin_marker, end_marker, trim, text_parts):
+@@ -524,6 +548,7 @@
+ 
+     marked, marked_tools, _ = mark_think_literals(messages, tools, service.literals,
+                                                   keep_tool_wrap=not getattr(service, 'qwen4', False))
++    marked = _fill_image_only_query(marked)
+     original = service.render_prompt(marked, marked_tools, kwargs)
+ 
+     def tokenize(text):

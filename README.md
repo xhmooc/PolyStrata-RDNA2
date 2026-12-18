@@ -1,5 +1,24 @@
 <h1 align="center">PolyStrata</h1>
 
+# PolyStrata-RDNA2
+
+**Windows / AMD RDNA2 (gfx1030 / gfx1031 / gfx1032) fork of PolyStrata 0.2.20-poly.15** — merges the
+[jstamagal/Strata-gfx1030](https://github.com/jstamagal/Strata-gfx1030) RDNA2 engine work (engine `0.1.75.2`)
+and a few RDNA2 default switches from [fgroo/NoTensorStrata](https://github.com/fgroo/NoTensorStrata).
+
+- RDNA2 cards automatically use the RDNA2 kernel paths and defaults (`STRATA_GFX103X_DEFAULTS=0` disables the defaults).
+- RDNA3 / RDNA4 (gfx11xx / gfx12xx) upstream paths remain in the tree and can be compiled with `-Architecture`,
+  but this fork is only validated on RDNA2 / gfx1031.
+- Windows build: [`docs/BUILD_WINDOWS_RDNA2.md`](docs/BUILD_WINDOWS_RDNA2.md) and
+  [`scripts/windows/build-rdna2.ps1`](scripts/windows/build-rdna2.ps1).
+- Optional KVMem image-only-query patch: `patches/kvmem/0001-image-only-default-query.patch`.
+
+```powershell
+.\scripts\windows\build-rdna2.ps1 -RocmPath <ROCm-TheRock> -KvmemSourceDir <kvmem-repo>\kvmem -Architecture gfx1031
+```
+
+---
+
 **English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md)
 
 <p align="center"><b>Run large AI models on your own PC</b><br>
